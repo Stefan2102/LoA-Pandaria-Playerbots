@@ -236,7 +236,8 @@ void BattlePet::SetCurrentHealth(uint32 health)
     if (health > GetMaxHealth())
         health = GetMaxHealth();
 
-    if (!IsAlive() && health)
+    // during a battle only special effects bring a pet back, a caught one still has health
+    if (!m_petBattle && !IsAlive() && health)
         States[BATTLE_PET_STATE_IS_DEAD] = 0;
 
     m_curHealth = health;
