@@ -44,8 +44,8 @@ public:
         };
         static std::vector<ChatCommand> accountLockCommandTable =
         {
-            { "country",        &HandleAccountLockCountryCommand, rbac::RBAC_PERM_COMMAND_ACCOUNT_LOCK_COUNTRY, Trinity::ChatCommands::Console::Yes },
-            { "ip",             &HandleAccountLockIpCommand,      rbac::RBAC_PERM_COMMAND_ACCOUNT_LOCK_IP,      Trinity::ChatCommands::Console::Yes },
+            { "country",        &HandleAccountLockCountryCommand, rbac::RBAC_PERM_COMMAND_ACCOUNT_LOCK_COUNTRY, Trinity::ChatCommands::Console::No },
+            { "ip",             &HandleAccountLockIpCommand,      rbac::RBAC_PERM_COMMAND_ACCOUNT_LOCK_IP,      Trinity::ChatCommands::Console::No },
         };
 
         static std::vector<ChatCommand> accountSetCommandTable =

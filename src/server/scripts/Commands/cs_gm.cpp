@@ -150,9 +150,6 @@ public:
                 if (handler->GetSession() && !itr->second->IsVisibleGloballyFor(handler->GetSession()->GetPlayer()))
                     continue;
 
-                if (!handler->GetSession() && !itr->second->IsVisible() && itr_sec > handler->GetSession()->GetSecurity())
-                    continue;
-
                 if (first)
                 {
                     handler->SendSysMessage(LANG_GMS_ON_SRV);

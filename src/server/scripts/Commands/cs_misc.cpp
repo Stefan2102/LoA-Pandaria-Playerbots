@@ -182,8 +182,8 @@ public:
                     { "bonus", &HandleLootShowBonusCommand, rbac::RBAC_PERM_COMMAND_LOOT_SHOW_BONUS, Trinity::ChatCommands::Console::Yes },
                 }, rbac::RBAC_PERM_COMMAND_LOOT_SHOW, Trinity::ChatCommands::Console::Yes },
                 { "get", {
-                    { "personal", &HandleLootGetPersonalCommand, rbac::RBAC_PERM_COMMAND_LOOT_GET_PERSONAL, Trinity::ChatCommands::Console::Yes },
-                    { "bonus", &HandleLootGetBonusCommand, rbac::RBAC_PERM_COMMAND_LOOT_GET_BONUS, Trinity::ChatCommands::Console::Yes },
+                    { "personal", &HandleLootGetPersonalCommand, rbac::RBAC_PERM_COMMAND_LOOT_GET_PERSONAL, Trinity::ChatCommands::Console::No },
+                    { "bonus", &HandleLootGetBonusCommand, rbac::RBAC_PERM_COMMAND_LOOT_GET_BONUS, Trinity::ChatCommands::Console::No },
                 }, rbac::RBAC_PERM_COMMAND_LOOT_GET, Trinity::ChatCommands::Console::No },
             }, rbac::RBAC_PERM_COMMAND_LOOT, Trinity::ChatCommands::Console::Yes },
             { "bg", bgCommandTable, rbac::RBAC_PERM_COMMAND_BG, Trinity::ChatCommands::Console::No },
@@ -2256,7 +2256,7 @@ public:
             }
         }
 
-        std::string mutedBy = handler->GetSession()->GetPlayer()->GetName();
+        std::string mutedBy = handler->GetSession() ? handler->GetSession()->GetPlayerName() : handler->GetTrinityString(LANG_CONSOLE_COMMAND);
 
         // Mute time in minutes
         uint32 muteTime = strtoul(cmuteTimeStr, nullptr, 10);
@@ -2346,7 +2346,7 @@ public:
         if (handler->HasLowerSecurity(target, charId, true))
             return false;
 
-        std::string unmutedBy = handler->GetSession()->GetPlayer()->GetName();
+        std::string unmutedBy = handler->GetSession() ? handler->GetSession()->GetPlayerName() : handler->GetTrinityString(LANG_CONSOLE_COMMAND);
 
         if (sWorld->getBoolConfig(CONFIG_GM_USE_ONLINE_MUTES))
         {
@@ -3511,14 +3511,16 @@ public:
         if (!id)
             return false;
 
-        Player* player = handler->GetSession()->GetPlayer();
-
-        uint32 spec = player->GetLootSpecialization();
-        if (!spec)
-            spec = player->GetTalentSpecialization();
-
+        uint32 spec = 0;
         if (tok.size() > 1)
             spec = std::strtoul(tok[1], nullptr, 10);
+        else if (handler->GetSession())
+        {
+            Player* player = handler->GetSession()->GetPlayer();
+            spec = player->GetLootSpecialization();
+            if (!spec)
+                spec = player->GetTalentSpecialization();
+        }
 
         auto const* specEntry = sChrSpecializationStore.LookupEntry(spec);
         if (!specEntry)
@@ -4403,7 +4405,7 @@ public:
             {
                 std::string name = item->Name1;
                 if (ItemLocale const* locale = sObjectMgr->GetItemLocale(itemEntry))
-                    sObjectMgr->GetLocaleString(locale->Name, handler->GetSession()->GetSessionDbLocaleIndex(), name);
+                    sObjectMgr->GetLocaleString(locale->Name, LocaleConstant(handler->GetSessionDbLocaleIndex()), name);
 
                 handler->PSendSysMessage("%s - ID %u - %ux |c%x|Hitem:%u:%u:%u:%u:%u:%u:%d:%u:%u|h[%s]|h|r (guid: %u) - %s Status - %s", deleteDate.c_str(), id, itemCount, ItemQualityColors[item->Quality], itemEntry, 0, 0, 0, 0, 0, 0, 0, 0, name.c_str(), oldItemGuid.GetCounter(), deleteTypeStr, restoredTypeStr);
             }
