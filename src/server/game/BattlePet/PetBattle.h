@@ -125,12 +125,13 @@ public:
     PetBattle* GetParentBattle() const { return m_petBattle; }
     Player* GetOwner() const { return m_owner; }
     uint64 GetOwnerGuid() const { return m_ownerGuid; }
-    Creature* GetWildBattlePet() const { return m_wildBattlePet; }
+    uint32 GetWildBattlePetMapId() const { return m_wildBattlePetMapId; }
     ObjectGuid GetCreatureGuid() const { return m_creatureGuid; }
     uint32 GetTrainerEntry() const { return m_trainerEntry; }
     uint32 GetTrainerDisplayId() const { return m_trainerDisplayId; }
     uint8 GetTeamIndex() const { return m_teamIndex; }
 
+    bool IsWild() const { return !m_owner && !m_trainerEntry; }
     bool IsTrainer() const { return m_trainerEntry != 0; }
     bool IsControlledByPlayer() const { return m_owner != nullptr; }
 
@@ -164,6 +165,7 @@ public:
     void AddPlayer(Player* player);
     void AddWildBattlePet(Creature* creature);
     void AddTrainer(Creature* trainer);
+    void AddComputerPet(BattlePetSpeciesEntry const* speciesEntry, uint8 level, uint8 quality, uint8 breed);
 
     void ResetActiveAbility();
 
@@ -189,11 +191,11 @@ private:
 
     Player* m_owner = nullptr;
     uint64 m_ownerGuid = 0;
-    Creature* m_wildBattlePet = nullptr;
+    uint32 m_wildBattlePetMapId = 0;
     ObjectGuid m_creatureGuid;                          // wild battle pet or trainer the team belongs to
     uint32 m_trainerEntry = 0;
     uint32 m_trainerDisplayId = 0;
-    std::vector<std::unique_ptr<BattlePet>> m_trainerPets;  // a trainer's pets only exist during the battle
+    std::vector<std::unique_ptr<BattlePet>> m_computerPets; // pets of a trainer and wild pets only exist during the battle
     BattlePet* m_activePet = nullptr;
     PetBattleTeamIndex m_teamIndex;
     uint32 m_turn = 0;

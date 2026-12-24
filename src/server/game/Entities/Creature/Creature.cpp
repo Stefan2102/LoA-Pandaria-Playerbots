@@ -300,6 +300,8 @@ void Creature::AddToWorld()
         if (((GetCreatureTemplate()->rank == CREATURE_ELITE_RARE || GetCreatureTemplate()->rank == CREATURE_ELITE_RAREELITE) && GetZoneId() == 6757) || // Timeless Isle (or only rare elite?...)
             (!GetMap()->Instanceable() && sLootMgr->GetPersonalLoot(GetEntry())))   // World Bosses
             m_hasNormalLootMode = false;
+
+        sBattlePetSpawnMgr->OnAddToWorld(this);
     }
 }
 
@@ -307,6 +309,8 @@ void Creature::RemoveFromWorld()
 {
     if (IsInWorld())
     {
+        sBattlePetSpawnMgr->OnRemoveFromWorld(this);
+
         if (GetZoneScript())
             GetZoneScript()->OnCreatureRemove(this);
         
@@ -419,6 +423,8 @@ void Creature::RemoveCorpse(bool setSpawnTime)
     GetRespawnPosition(x, y, z, &o);
     SetHomePosition(x, y, z, o);
     GetMap()->CreatureRelocation(this, x, y, z, o);
+
+    sBattlePetSpawnMgr->OnCorpseRemoved(this);
 }
 
 /**
@@ -683,6 +689,8 @@ void Creature::Update(uint32 diff)
             if (m_respawnTime <= now)
             {
                 bool allowed = IsAIEnabled ? AI()->CanRespawn() : true;     // First check if there are any scripts that object to us respawning
+                if (allowed && !sBattlePetSpawnMgr->CanRespawn(this))       // Replaced by a wild battle pet or fighting as one
+                    allowed = false;
                 if (!allowed)                                               // Will be rechecked on next Update call
                     break;
 
@@ -1667,8 +1675,6 @@ bool Creature::LoadCreatureFromDB(uint32 guid, Map* map, bool addToMap)
 
     if (addToMap && !GetMap()->AddToMap(this))
         return false;
-
-    sBattlePetSpawnMgr->OnAddToMap(this);
 
     return true;
 }

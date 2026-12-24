@@ -18,60 +18,37 @@
 #ifndef BATTLE_PET_SPAWN_MGR
 #define BATTLE_PET_SPAWN_MGR
 
-#include "BattlePet.h"
 #include "Common.h"
+#include "ObjectGuid.h"
+#include <unordered_map>
+#include <unordered_set>
+
+class Creature;
+class Map;
+struct BattlePetSpeciesEntry;
 
 #define BATTLE_PET_SPAWN_MGR_UPDATE 2000
 
-//          replacement  
-typedef std::map<ObjectGuid, BattlePet*> BattlePetInfoStore;
-//             replaced  replacement
-typedef std::map<ObjectGuid, ObjectGuid> CreatureReplacedRelationStore;
-//         toBeReplaced
-typedef std::set<ObjectGuid> ReadyReplacementStore;
-
-struct BattlePetSpawnTemplate
+// the battle pet a creature in the world stands for
+struct WildBattlePet
 {
-    uint16 Species;
-    uint32 Entry;
-    uint8 Max;
-    uint8 MinLevel;
-    uint8 MaxLevel;
-
-    BattlePetInfoStore WildBattlePetInfo;                       // contains BattlePet info for replacement creatures
-    CreatureReplacedRelationStore CreaturesRelation;            // contains replaced guids and their replacements
-    ReadyReplacementStore CreaturesReadyForReplace;             // contains creatures currently in the world ready for replacement
+    BattlePetSpeciesEntry const* Species = nullptr;
+    uint8 Level = 1;
+    uint8 Quality = 0;
+    uint8 Breed = 0;
 };
 
-typedef std::vector<BattlePetSpawnTemplate> WildBattlePetSpawnVec;
-
-// handles spawning of battle pets in a particular zone
-class BattlePetSpawnZoneMgr
-{
-public:
-    void AddTemplate(BattlePetSpawnTemplate spawnTemplate) { m_spawnTemplates.push_back(spawnTemplate); }
-
-    void PopulateZone(Map* map);
-    void DepopulateZone(Map* map);
-
-    void OnAddToZone(Creature* creature);
-    void OnRemoveFromZone(Creature* creature);
-    void OnRespawn(Creature* creature, BattlePet* battlePet);
-
-    void SpawnCreature(Map* map, ObjectGuid guid, BattlePetSpawnTemplate* spawnTemplate);
-    void RemoveCreature(Map* map, ObjectGuid guid, BattlePetSpawnTemplate* spawnTemplate);
-
-    WildBattlePetSpawnVec m_spawnTemplates;
-};
-
-typedef std::map<uint32, BattlePetSpawnZoneMgr> WildBattlePetZonePool;
-typedef std::map<uint32, WildBattlePetZonePool> WildBattlePetMapPool;
-
-// handles global spawning of battle pets
+// Handles the wild battle pets of the open world.
+//
+// Every spawn of a wild battle pet creature is a battle pet itself. Some ordinary critters (creature_to_wild_pet) can
+// turn into a battle pet as well: a part of the critters in a zone is replaced by the creature of the battle pet, and
+// the critter only comes back after its battle pet is gone.
+//
+// The levels come from the zone the creature spawns in. The state of a map is only touched while this map is updated or
+// from the world thread, so it doesn't need a lock.
 class BattlePetSpawnMgr
 {
 public:
-
     static BattlePetSpawnMgr* instance()
     {
         static BattlePetSpawnMgr _instance;
@@ -81,21 +58,71 @@ public:
     void Initialise();
     void Update(uint32 diff);
 
-    BattlePet* GetWildBattlePet(Creature* creature);
+    WildBattlePet const* GetWildBattlePet(Creature const* creature) const;
+    // battle pet of the same zone that joins the battle of the creature, Species is not set if the zone has none
+    WildBattlePet GenerateTeamMember(Creature const* creature) const;
 
-    void OnAddToMap(Creature* creature);
-    void OnRemoveFromMap(Creature* creature);
+    void OnAddToWorld(Creature* creature);
+    void OnRemoveFromWorld(Creature* creature);
     void OnRespawn(Creature* creature);
+    void OnCorpseRemoved(Creature* creature);
+    bool CanRespawn(Creature const* creature) const;
 
     void EnteredBattle(Creature* creature);
-    void LeftBattle(Creature* creature, bool killed);
-
-    void PopulateWorld();
-    void DepopulateMap(uint32 map);
+    void LeftBattle(uint32 mapId, ObjectGuid guid, bool killed);
 
 private:
-    WildBattlePetMapPool m_battlePetMapPools;
-    uint32 m_updateTimer;
+    struct Zone;
+
+    // all spawns of one creature entry in a zone
+    struct Pool
+    {
+        Zone const* ParentZone = nullptr;
+        BattlePetSpeciesEntry const* Species = nullptr;
+        bool ReplacesCreature = false;                      // critter that is replaced by the creature of the battle pet
+        uint32 SpawnCount = 0;
+        uint32 MaxReplaced = 0;
+        uint32 Replaced = 0;
+        std::unordered_set<ObjectGuid> Candidates;          // critters in the world
+    };
+
+    struct Zone
+    {
+        uint8 MinLevel = 0;
+        uint8 MaxLevel = 0;
+        std::map<uint32, Pool> Pools;                       // by creature entry
+    };
+
+    struct ActivePet
+    {
+        WildBattlePet BattlePet;
+        Pool* ParentPool = nullptr;
+        ObjectGuid ReplacedCreature;                        // empty if the creature is a battle pet itself
+        bool InBattle = false;
+    };
+
+    struct MapState
+    {
+        std::map<uint32, Zone> Zones;
+        std::unordered_map<uint32, Pool*> Spawns;           // by spawn id
+        std::unordered_map<ObjectGuid, ActivePet> ActivePets;
+        std::unordered_map<ObjectGuid, ObjectGuid> ReplacedCreatures;   // critter -> creature of the battle pet
+    };
+
+    MapState* GetMapState(uint32 mapId);
+    MapState const* GetMapState(uint32 mapId) const;
+    static Pool* GetPool(MapState& state, Creature const* creature);
+
+    WildBattlePet GenerateBattlePet(Pool const& pool) const;
+    void MakeWildBattlePet(MapState& state, Creature* creature, Pool* pool, ObjectGuid replacedCreature = ObjectGuid::Empty);
+    static void UpdateCreature(Creature* creature, WildBattlePet const& battlePet);
+    void ReplaceCreatures(MapState& state, Map* map);
+    bool ReplaceCreature(MapState& state, Creature* creature, Pool* pool);
+    void ReleaseBattlePet(MapState& state, Map* map, ObjectGuid guid);
+
+    std::unordered_map<uint32, MapState> m_maps;
+    std::unordered_map<uint32, uint8> m_minQuality;         // by species
+    uint32 m_updateTimer = 0;
 };
 
 #define sBattlePetSpawnMgr BattlePetSpawnMgr::instance()

@@ -10776,7 +10776,7 @@ uint8 ObjectMgr::BattlePetGetRandomBreed(uint32 speciesId) const
         }
     }
 
-    return 0;
+    return 3;                                               // balanced breed
 }
 
 uint8 ObjectMgr::BattlePetGetRandomQuality(uint32 speciesId) const

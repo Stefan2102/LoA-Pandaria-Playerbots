@@ -581,8 +581,8 @@ struct AreaTableEntry
     //uint32 unk22;                                         // 25 4.0.0
     //uint32 unk23;                                         // 26 4.0.0
     //uint32 unk24;                                         // 27 - worldStateId
-    //uint32 unk25;                                         // 28, Pandaria
-    //uint32 unk26;                                         // 29, Pandaria
+    uint32  WildBattlePetMinLevel;                          // 28
+    uint32  WildBattlePetMaxLevel;                          // 29
 
     // helpers
     bool IsSanctuary() const

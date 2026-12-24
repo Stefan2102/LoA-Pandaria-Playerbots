@@ -101,7 +101,7 @@ struct BattlePetSpeciesEntry
     uint32 IconId;                                          // 2 - icon id
     uint32 SpellId;                                         // 3 - summon spell id (Spell.dbc)
     uint32 FamilyId;                                        // 4 - battle pet family id
-    //int32 Unk1;                                           // 5
+    uint32 Source;                                          // 5 - where the battle pet comes from, 4 is caught in the wild
     uint32 Flags;                                           // 6 - flags (see BattlePetSpeciesFlags enum)
     char const* Description;                                     // 7 - description text, contains method to obtain and cost
     char const* Flavor;                                          // 8 - flavor text

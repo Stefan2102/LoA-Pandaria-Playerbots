@@ -21,6 +21,7 @@
 #include "BattlePetSpawnMgr.h"
 #include "Chat.h"
 #include "Containers.h"
+#include "DB2Enums.h"
 #include "Map.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -58,20 +59,34 @@ void PetBattleTeam::AddPlayer(Player* player)
 
 void PetBattleTeam::AddWildBattlePet(Creature* creature)
 {
-    auto battlePet = sBattlePetSpawnMgr->GetWildBattlePet(creature);
-    ASSERT(battlePet);
+    auto wildBattlePet = sBattlePetSpawnMgr->GetWildBattlePet(creature);
+    ASSERT(wildBattlePet);
 
-    battlePet->SetBattleInfo(m_teamIndex, ConvertToGlobalIndex(BattlePets.size()));
+    m_creatureGuid = creature->GetGUID();
+    m_wildBattlePetMapId = creature->GetMapId();
 
-    BattlePets.push_back(battlePet);
+    AddComputerPet(wildBattlePet->Species, wildBattlePet->Level, wildBattlePet->Quality, wildBattlePet->Breed);
 
-    // only update creature if it's the first to the team
-    if (!m_wildBattlePet)
+    // other pets of the zone join the battle at higher levels, but the ones that can't be tamed always fight alone
+    uint8 teamSize = 1;
+    if (!(wildBattlePet->Species->Flags & BATTLE_PET_FLAG_NOT_TAMEABLE))
     {
-        m_wildBattlePet = creature;
-        m_creatureGuid = creature->GetGUID();
-        SelectFrontPet(battlePet);
+        if (wildBattlePet->Level >= 15)
+            teamSize = 3;
+        else if (wildBattlePet->Level >= 5)
+            teamSize = 2;
     }
+
+    while (BattlePets.size() < teamSize)
+    {
+        WildBattlePet teamMember = sBattlePetSpawnMgr->GenerateTeamMember(creature);
+        if (!teamMember.Species)
+            break;
+
+        AddComputerPet(teamMember.Species, teamMember.Level, teamMember.Quality, teamMember.Breed);
+    }
+
+    SelectFrontPet(GetPet(0));
 }
 
 void PetBattleTeam::AddTrainer(Creature* trainer)
@@ -88,18 +103,21 @@ void PetBattleTeam::AddTrainer(Creature* trainer)
         if (BattlePets.size() >= PET_BATTLE_MAX_TEAM_PETS)
             break;
 
-        auto speciesEntry = sBattlePetSpeciesStore.LookupEntry(member.Species);
-
-        m_trainerPets.emplace_back(new BattlePet(0, member.Species, speciesEntry->FamilyId, member.Level, member.Quality, member.Breed));
-
-        auto battlePet = m_trainerPets.back().get();
-        battlePet->SetBattleInfo(m_teamIndex, ConvertToGlobalIndex(BattlePets.size()));
-        battlePet->InitialiseAbilities(true);
-
-        BattlePets.push_back(battlePet);
+        AddComputerPet(sBattlePetSpeciesStore.LookupEntry(member.Species), member.Level, member.Quality, member.Breed);
     }
 
     SelectFrontPet(GetPet(0));
+}
+
+void PetBattleTeam::AddComputerPet(BattlePetSpeciesEntry const* speciesEntry, uint8 level, uint8 quality, uint8 breed)
+{
+    m_computerPets.emplace_back(new BattlePet(0, speciesEntry->SpeciesId, speciesEntry->FamilyId, level, quality, breed));
+
+    auto battlePet = m_computerPets.back().get();
+    battlePet->SetBattleInfo(m_teamIndex, ConvertToGlobalIndex(BattlePets.size()));
+    battlePet->InitialiseAbilities(true);
+
+    BattlePets.push_back(battlePet);
 }
 
 void PetBattleTeam::ActivePetPrepareCast(uint32 abilityId)
@@ -447,9 +465,6 @@ PetBattle::PetBattle(uint32 battleId, PetBattleRequest const& request)
             opponentTeam->AddTrainer(request.Opponent->ToCreature());
         else
             opponentTeam->AddWildBattlePet(request.Opponent->ToCreature());
-
-        // TODO: nearby wild battle pets should join the pet battle as well
-        // ...
     }
     else
         opponentTeam->AddPlayer(request.Opponent->ToPlayer());
@@ -642,8 +657,8 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
                 SendFinalRound(player);
         }
 
-        if (auto creature = team->GetWildBattlePet())
-            sBattlePetSpawnMgr->LeftBattle(creature, team == lostTeam);
+        if (team->IsWild())
+            sBattlePetSpawnMgr->LeftBattle(team->GetWildBattlePetMapId(), team->GetCreatureGuid(), team == lostTeam);
     }
 
     m_state = PetBattleState::Finished;
@@ -1865,11 +1880,7 @@ void PetBattleSystem::StartWildBattle(Player* player, PetBattleRequest& request)
 
     PreparePlayer(player, wildBattlePet, request);
 
-    // setup wild battle pet
-    wildBattlePet->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
-    wildBattlePet->SetTarget(player->GetGUID());
-    wildBattlePet->SetControlled(true, UNIT_STATE_ROOT);
-
+    // the creature disappears from the world during the battle
     sBattlePetSpawnMgr->EnteredBattle(wildBattlePet);
 
     request.Type = PET_BATTLE_TYPE_PVE;

@@ -113,8 +113,6 @@ Intensity(0.0f) { }
 
 Map::~Map()
 {
-    sBattlePetSpawnMgr->DepopulateMap(i_mapEntry->MapID);
-
     sScriptMgr->OnDestroyMap(this);
 
     {
@@ -1158,9 +1156,6 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
 template<class T>
 void Map::RemoveFromMap(T *obj, bool remove)
 {
-    if (Creature* creature = obj->ToCreature())
-        sBattlePetSpawnMgr->OnRemoveFromMap(creature);
-
     obj->RemoveFromWorld();
     if (obj->isActiveObject() || obj->GetActiveFlags() != ActiveFlags::None)
         RemoveFromActive(obj);

@@ -1369,6 +1369,7 @@ class ObjectMgr
         void LoadPetBattleTrainerTeams();
 
         // pets of a creature that players can challenge to a pet battle, nullptr if it isn't a trainer
+        std::unordered_map<uint32, PetBattleTrainerTeam> const& GetPetBattleTrainerTeams() const { return _petBattleTrainerTeamStore; }
         PetBattleTrainerTeam const* GetPetBattleTrainerTeam(uint32 creatureEntry) const
         {
             auto itr = _petBattleTrainerTeamStore.find(creatureEntry);

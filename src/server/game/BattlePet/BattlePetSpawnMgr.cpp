@@ -16,402 +16,545 @@
 */
 
 #include "BattlePetSpawnMgr.h"
+#include "BattlePet.h"
+#include "Containers.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
+#include "DB2Enums.h"
 #include "DB2Stores.h"
 #include "Log.h"
-#include "ObjectAccessor.h"
+#include "MapManager.h"
 #include "ObjectMgr.h"
+#include "Random.h"
+#include "SharedDefines.h"
+#include <set>
+#include <sstream>
+
+// value of BattlePetSpeciesEntry::Source for the pets that are caught in the wild
+#define BATTLE_PET_SOURCE_WILD 4
+
+namespace
+{
+    // most zones have their own battle pet levels, the starting areas use the ones of the zone around them
+    AreaTableEntry const* GetBattlePetZone(uint32 zoneId)
+    {
+        AreaTableEntry const* zone = sAreaTableStore.LookupEntry(zoneId);
+        if (zone && !zone->WildBattlePetMinLevel && !zone->WildBattlePetMaxLevel && zone->ParentAreaID)
+            zone = sAreaTableStore.LookupEntry(zone->ParentAreaID);
+
+        if (!zone || !zone->WildBattlePetMinLevel || !zone->WildBattlePetMaxLevel)
+            return nullptr;
+
+        return zone;
+    }
+
+    // the more critters a zone has, the smaller is the part of them that turns into battle pets
+    uint32 GetMaxReplaced(uint32 spawnCount)
+    {
+        if (spawnCount <= 3)
+            return spawnCount;
+        if (spawnCount <= 10)
+            return spawnCount * 2 / 3;
+        if (spawnCount <= 30)
+            return spawnCount / 2;
+        return spawnCount / 3;
+    }
+
+    uint8 RollQuality()
+    {
+        uint32 roll = urand(0, 999);
+        if (roll < 420)
+            return ITEM_QUALITY_POOR;
+        if (roll < 750)
+            return ITEM_QUALITY_NORMAL;
+        if (roll < 950)
+            return ITEM_QUALITY_UNCOMMON;
+        return ITEM_QUALITY_RARE;
+    }
+
+    // the respawn time only counts from the moment the battle pet is gone
+    void StartRespawn(Creature* creature)
+    {
+        if (creature->IsAlive())
+            return;
+
+        creature->SetRespawnTime(creature->GetRespawnDelay());
+        creature->SaveRespawnTime();
+    }
+}
 
 void BattlePetSpawnMgr::Initialise()
 {
-    m_updateTimer = 0;
-
-    m_battlePetMapPools.clear();
-
     uint32 oldMSTime = getMSTime();
 
-    QueryResult result = WorldDatabase.Query("SELECT zone, species, entry, max, minLevel, maxLevel FROM battle_pet_wild_pool");
+    m_updateTimer = 0;
+    m_maps.clear();
+    m_minQuality.clear();
+
+    if (QueryResult result = WorldDatabase.Query("SELECT Species, MinQuality FROM battlepet_template"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            uint32 species = fields[0].GetUInt32();
+            uint8 quality  = fields[1].GetUInt8();
+
+            if (!sBattlePetSpeciesStore.LookupEntry(species))
+            {
+                TC_LOG_ERROR("sql.sql", "Table `battlepet_template` has a not existing battle pet species %u, skipped.", species);
+                continue;
+            }
+
+            if (quality > ITEM_QUALITY_LEGENDARY)
+            {
+                TC_LOG_ERROR("sql.sql", "Table `battlepet_template` has an invalid quality %u for species %u, skipped.", quality, species);
+                continue;
+            }
+
+            m_minQuality[species] = quality;
+        } while (result->NextRow());
+    }
+    else
+        TC_LOG_ERROR("server.loading", ">> Loaded 0 battle pet templates. DB table `battlepet_template` is empty.");
+
+    // the pets of the trainers are never found in the wild
+    std::set<uint32> trainerSpecies;
+    for (auto&& trainerTeam : sObjectMgr->GetPetBattleTrainerTeams())
+        for (auto&& member : trainerTeam.second)
+            trainerSpecies.insert(member.Species);
+
+    auto canBeWild = [&](uint32 species)
+    {
+        return m_minQuality.find(species) != m_minQuality.end() && trainerSpecies.find(species) == trainerSpecies.end();
+    };
+
+    // creatures that are battle pets themselves and critters that can turn into one
+    std::unordered_map<uint32, BattlePetSpeciesEntry const*> speciesByCreature;
+    for (uint32 i = 0; i < sBattlePetSpeciesStore.GetNumRows(); ++i)
+        if (auto speciesEntry = sBattlePetSpeciesStore.LookupEntry(i))
+            if (speciesEntry->Source == BATTLE_PET_SOURCE_WILD && canBeWild(speciesEntry->SpeciesId))
+                speciesByCreature[speciesEntry->NpcId] = speciesEntry;
+
+    if (QueryResult result = WorldDatabase.Query("SELECT CreatureID, Species FROM creature_to_wild_pet"))
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            uint32 entry   = fields[0].GetUInt32();
+            uint32 species = fields[1].GetUInt32();
+
+            if (!sObjectMgr->GetCreatureTemplate(entry))
+            {
+                TC_LOG_ERROR("sql.sql", "Table `creature_to_wild_pet` has a not existing creature entry %u, skipped.", entry);
+                continue;
+            }
+
+            auto speciesEntry = sBattlePetSpeciesStore.LookupEntry(species);
+            if (!speciesEntry || !sObjectMgr->GetCreatureTemplate(speciesEntry->NpcId))
+            {
+                TC_LOG_ERROR("sql.sql", "Table `creature_to_wild_pet` has an invalid battle pet species %u for creature entry %u, skipped.", species, entry);
+                continue;
+            }
+
+            if (canBeWild(species))
+                speciesByCreature.emplace(entry, speciesEntry);
+        } while (result->NextRow());
+    }
+    else
+        TC_LOG_ERROR("server.loading", ">> Loaded 0 critters that turn into wild battle pets. DB table `creature_to_wild_pet` is empty.");
+
+    if (speciesByCreature.empty())
+        return;
+
+    std::ostringstream entries;
+    for (auto&& creature : speciesByCreature)
+        entries << (entries.tellp() > 0 ? "," : "") << creature.first;
+
+    QueryResult result = WorldDatabase.PQuery("SELECT guid, zoneId FROM creature WHERE id IN (%s)", entries.str().c_str());
     if (!result)
     {
-        TC_LOG_ERROR("server.loading", ">> Loaded 0 wild battle pet spawn definitions. DB table `battle_pet_wild_pool` is empty.");
+        TC_LOG_ERROR("server.loading", ">> Loaded 0 wild battle pet spawns.");
         return;
     }
 
     uint32 count = 0;
+    uint32 zoneCount = 0;
+
     do
     {
         Field* fields = result->Fetch();
-        uint32 zoneId   = fields[0].GetUInt32();
-        uint16 species  = fields[1].GetUInt16();
-        uint32 npcEntry = fields[2].GetUInt32();
-        uint8 max       = fields[3].GetUInt8();
-        uint8 minLevel  = fields[4].GetUInt8();
-        uint8 maxLevel  = fields[5].GetUInt8();
+        uint32 spawnId = fields[0].GetUInt32();
+        uint32 zoneId  = fields[1].GetUInt32();
 
-        // check if battle pet species is valid
-        auto speciesEntry = sBattlePetSpeciesStore.LookupEntry(species);
-        if (!speciesEntry)
-        {
-            TC_LOG_INFO("server.loading", "Invalid battle pet species %u in `wild_battlepet_zone_pool` table, skipping!", species);
+        CreatureData const* data = sObjectMgr->GetCreatureData(spawnId);
+        if (!data)
             continue;
-        }
 
-        // check if zone is valid
-        int32 mapId = -1;
-        for (uint32 i = 0; i < sAreaTableStore.GetNumRows(); ++i)
-        {
-            if (auto areaInfo = sAreaTableStore.LookupEntry(i))
-            {
-                if (areaInfo->ID != zoneId)
-                    continue;
-
-                mapId = areaInfo->mapid;
-                break;
-            }
-        }
-
-        if (mapId == -1)
-        {
-            TC_LOG_INFO("server.loading", "Invalid zone id %u in `wild_battlepet_zone_pool` table, skipping!", zoneId);
+        // only the open world has wild battle pets
+        MapEntry const* mapEntry = sMapStore.LookupEntry(data->mapId);
+        if (!mapEntry || mapEntry->Instanceable())
             continue;
-        }
 
-        bool duplicate = false;
+        if (!zoneId)
+            zoneId = sMapMgr->GetZoneId(data->phaseMask, data->mapId, data->posX, data->posY, data->posZ);
 
-        for (uint32 i = 0; i < m_battlePetMapPools[mapId][zoneId].m_spawnTemplates.size(); i++)
-        {
-            // make sure there are no duplicate entries for the zone
-            if (m_battlePetMapPools[mapId][zoneId].m_spawnTemplates[i].Entry == npcEntry)
-            {
-                duplicate = true;
-                break;;
-            }
-        }
-
-        if (duplicate)
-        {
-            TC_LOG_INFO("server.loading", "`wild_battlepet_zone_pool` duplicate entry (%u) for map %u and zone %u", npcEntry, mapId, zoneId);
+        AreaTableEntry const* zoneEntry = GetBattlePetZone(zoneId);
+        if (!zoneEntry)
             continue;
+
+        BattlePetSpeciesEntry const* speciesEntry = speciesByCreature[data->id];
+        MapState& state = m_maps[data->mapId];
+
+        Zone& zone = state.Zones[zoneEntry->ID];
+        if (zone.Pools.empty())
+        {
+            zone.MinLevel = std::min<uint32>(zoneEntry->WildBattlePetMinLevel, BATTLE_PET_MAX_LEVEL);
+            zone.MaxLevel = std::min<uint32>(std::max(zoneEntry->WildBattlePetMinLevel, zoneEntry->WildBattlePetMaxLevel), BATTLE_PET_MAX_LEVEL);
+            ++zoneCount;
         }
 
-        BattlePetSpawnTemplate spawnTemplate;
-        spawnTemplate.Entry    = npcEntry;
-        spawnTemplate.Species  = species;
-        spawnTemplate.Max      = max;
-        spawnTemplate.MinLevel = minLevel;
-        spawnTemplate.MaxLevel = maxLevel;
+        Pool& pool = zone.Pools[data->id];
+        pool.ParentZone = &zone;
+        pool.Species = speciesEntry;
+        pool.ReplacesCreature = speciesEntry->NpcId != data->id;
+        ++pool.SpawnCount;
+        pool.MaxReplaced = pool.ReplacesCreature ? GetMaxReplaced(pool.SpawnCount) : 0;
 
-        m_battlePetMapPools[mapId][zoneId].AddTemplate(spawnTemplate);
-
-        count++;
-
+        state.Spawns[spawnId] = &pool;
+        ++count;
     } while (result->NextRow());
 
-    TC_LOG_INFO("server.loading", ">> Loaded %u battle pet spawns in %u ms", count, GetMSTimeDiffToNow(oldMSTime));
-}
-
-void BattlePetSpawnMgr::OnAddToMap(Creature* creature)
-{
-    auto it = m_battlePetMapPools.find(creature->GetMapId());
-    if (it == m_battlePetMapPools.end())
-        return;
-
-    auto& pool = it->second;
-    auto it2 = pool.find(creature->GetZoneId());
-    if (it2 != pool.end())
-        it2->second.OnAddToZone(creature);
-}
-
-void BattlePetSpawnMgr::OnRemoveFromMap(Creature* creature)
-{
-    if (!creature->IsInGrid() || creature->IsSummon())
-        return;
-
-    auto it = m_battlePetMapPools.find(creature->GetMapId());
-    if (it == m_battlePetMapPools.end())
-        return;
-
-    auto& pool = it->second;
-    auto it2 = pool.find(creature->GetZoneId());
-    if (it2 != pool.end())
-        it2->second.OnRemoveFromZone(creature);
-}
-
-void BattlePetSpawnMgr::OnRespawn(Creature* creature)
-{
-    if (!creature)
-        return;
-
-    uint32 zoneId = creature->GetZoneId();
-    uint32 mapId = creature->GetMapId();
-
-    // check if there are any wild battle pets for the map
-    if (m_battlePetMapPools.find(mapId) == m_battlePetMapPools.end())
-        return;
-
-    // check if there are any wild battle pets for the zone
-    if (m_battlePetMapPools[mapId].find(zoneId) == m_battlePetMapPools[mapId].end())
-        return;
-
-    auto battlePet = GetWildBattlePet(creature);
-    if (!battlePet)
-        return;
-
-    m_battlePetMapPools[mapId][zoneId].OnRespawn(creature, battlePet);
-}
-
-void BattlePetSpawnMgr::PopulateWorld()
-{
-    // populate wild battle pets on all maps
-    for (auto &battlePetPool : m_battlePetMapPools)
-        for (auto &zonePool : battlePetPool.second)
-        {
-            auto map = sMapMgr->FindBaseMap(battlePetPool.first);
-            if (map)
-                zonePool.second.PopulateZone(map);
-        }
-}
-
-void BattlePetSpawnMgr::DepopulateMap(uint32 mapId)
-{
-    // check if there are any wild battle pets for the map
-    if (m_battlePetMapPools.find(mapId) == m_battlePetMapPools.end())
-        return;
-
-    // depopulate all wild battle pets in a map
-    for (auto &mapPool : m_battlePetMapPools[mapId])
-    {
-        auto map = sMapMgr->FindBaseMap(mapId);
-        mapPool.second.DepopulateZone(map);
-    }
+    TC_LOG_INFO("server.loading", ">> Loaded %u wild battle pet spawns in %u zones in %u ms", count, zoneCount, GetMSTimeDiffToNow(oldMSTime));
 }
 
 void BattlePetSpawnMgr::Update(uint32 diff)
 {
     m_updateTimer += diff;
+    if (m_updateTimer < BATTLE_PET_SPAWN_MGR_UPDATE)
+        return;
 
-    // update wild battle pets every 2 seconds
-    if (m_updateTimer >= BATTLE_PET_SPAWN_MGR_UPDATE)
+    m_updateTimer = 0;
+
+    for (auto&& state : m_maps)
+        if (Map* map = sMapMgr->FindBaseMap(state.first))
+            ReplaceCreatures(state.second, map);
+}
+
+BattlePetSpawnMgr::MapState* BattlePetSpawnMgr::GetMapState(uint32 mapId)
+{
+    auto itr = m_maps.find(mapId);
+    return itr != m_maps.end() ? &itr->second : nullptr;
+}
+
+BattlePetSpawnMgr::MapState const* BattlePetSpawnMgr::GetMapState(uint32 mapId) const
+{
+    auto itr = m_maps.find(mapId);
+    return itr != m_maps.end() ? &itr->second : nullptr;
+}
+
+BattlePetSpawnMgr::Pool* BattlePetSpawnMgr::GetPool(MapState& state, Creature const* creature)
+{
+    if (!creature->GetSpawnId())
+        return nullptr;
+
+    auto itr = state.Spawns.find(creature->GetSpawnId());
+    return itr != state.Spawns.end() ? itr->second : nullptr;
+}
+
+WildBattlePet const* BattlePetSpawnMgr::GetWildBattlePet(Creature const* creature) const
+{
+    MapState const* state = GetMapState(creature->GetMapId());
+    if (!state)
+        return nullptr;
+
+    auto itr = state->ActivePets.find(creature->GetGUID());
+    return itr != state->ActivePets.end() ? &itr->second.BattlePet : nullptr;
+}
+
+WildBattlePet BattlePetSpawnMgr::GenerateTeamMember(Creature const* creature) const
+{
+    MapState const* state = GetMapState(creature->GetMapId());
+    if (!state)
+        return {};
+
+    auto itr = state->ActivePets.find(creature->GetGUID());
+    if (itr == state->ActivePets.end())
+        return {};
+
+    // legendary battle pets always fight alone
+    std::vector<Pool const*> pools;
+    for (auto&& pool : itr->second.ParentPool->ParentZone->Pools)
+        if (m_minQuality.at(pool.second.Species->SpeciesId) != ITEM_QUALITY_LEGENDARY)
+            pools.push_back(&pool.second);
+
+    if (pools.empty())
+        return {};
+
+    return GenerateBattlePet(*Trinity::Containers::SelectRandomContainerElement(pools));
+}
+
+WildBattlePet BattlePetSpawnMgr::GenerateBattlePet(Pool const& pool) const
+{
+    uint8 minQuality = m_minQuality.at(pool.Species->SpeciesId);
+
+    WildBattlePet battlePet;
+    battlePet.Species = pool.Species;
+    battlePet.Quality = std::max(RollQuality(), minQuality);
+    battlePet.Breed   = sObjectMgr->BattlePetGetRandomBreed(pool.Species->SpeciesId);
+    battlePet.Level   = minQuality == ITEM_QUALITY_LEGENDARY ? uint8(BATTLE_PET_MAX_LEVEL)
+        : uint8(urand(pool.ParentZone->MinLevel, pool.ParentZone->MaxLevel));
+
+    return battlePet;
+}
+
+void BattlePetSpawnMgr::OnAddToWorld(Creature* creature)
+{
+    MapState* state = GetMapState(creature->GetMapId());
+    if (!state)
+        return;
+
+    Pool* pool = GetPool(*state, creature);
+    if (!pool)
+        return;
+
+    if (pool->ReplacesCreature)
+        pool->Candidates.insert(creature->GetGUID());
+    // a dead creature becomes a battle pet when it respawns
+    else if (creature->IsAlive())
+        MakeWildBattlePet(*state, creature, pool);
+}
+
+void BattlePetSpawnMgr::OnRemoveFromWorld(Creature* creature)
+{
+    MapState* state = GetMapState(creature->GetMapId());
+    if (!state)
+        return;
+
+    ReleaseBattlePet(*state, creature->GetMap(), creature->GetGUID());
+
+    Pool* pool = GetPool(*state, creature);
+    if (!pool || !pool->ReplacesCreature)
+        return;
+
+    pool->Candidates.erase(creature->GetGUID());
+
+    // the grid of the critter is unloaded, its battle pet can stand in another grid and stays there
+    auto itr = state->ReplacedCreatures.find(creature->GetGUID());
+    if (itr != state->ReplacedCreatures.end())
     {
-        PopulateWorld();
-        m_updateTimer = 0;
+        state->ActivePets[itr->second].ReplacedCreature.Clear();
+        state->ReplacedCreatures.erase(itr);
     }
 }
 
-BattlePet* BattlePetSpawnMgr::GetWildBattlePet(Creature* creature)
+void BattlePetSpawnMgr::OnRespawn(Creature* creature)
 {
-    if (!creature)
-        return nullptr;
+    MapState* state = GetMapState(creature->GetMapId());
+    if (!state)
+        return;
 
-    uint32 zoneId = creature->GetZoneId();
-    uint32 mapId = creature->GetMapId();
+    // battle pet that has won its battle
+    auto itr = state->ActivePets.find(creature->GetGUID());
+    if (itr != state->ActivePets.end())
+    {
+        UpdateCreature(creature, itr->second.BattlePet);
+        return;
+    }
 
-    // find wild battle pet in map and zone
-    for (auto &spawnTemplate : m_battlePetMapPools[mapId][zoneId].m_spawnTemplates)
-        if (spawnTemplate.WildBattlePetInfo.find(creature->GetGUID()) != spawnTemplate.WildBattlePetInfo.end())
-            return spawnTemplate.WildBattlePetInfo[creature->GetGUID()];
+    if (Pool* pool = GetPool(*state, creature))
+        if (!pool->ReplacesCreature && creature->IsInWorld())
+            MakeWildBattlePet(*state, creature, pool);
+}
 
-    return nullptr;
+void BattlePetSpawnMgr::OnCorpseRemoved(Creature* creature)
+{
+    MapState* state = GetMapState(creature->GetMapId());
+    if (!state)
+        return;
+
+    // creatures also disappear during the battle, they are still needed afterwards
+    auto itr = state->ActivePets.find(creature->GetGUID());
+    if (itr == state->ActivePets.end() || itr->second.InBattle)
+        return;
+
+    ReleaseBattlePet(*state, creature->GetMap(), creature->GetGUID());
+
+    // a creature that took the place of a critter doesn't respawn, the critter does
+    if (!creature->GetSpawnId())
+        creature->AddObjectToRemoveList();
+}
+
+bool BattlePetSpawnMgr::CanRespawn(Creature const* creature) const
+{
+    MapState const* state = GetMapState(creature->GetMapId());
+    if (!state)
+        return true;
+
+    if (state->ReplacedCreatures.find(creature->GetGUID()) != state->ReplacedCreatures.end())
+        return false;
+
+    auto itr = state->ActivePets.find(creature->GetGUID());
+    return itr == state->ActivePets.end() || !itr->second.InBattle;
 }
 
 void BattlePetSpawnMgr::EnteredBattle(Creature* creature)
 {
-    // remove creature from world
+    MapState* state = GetMapState(creature->GetMapId());
+    if (!state)
+        return;
+
+    auto itr = state->ActivePets.find(creature->GetGUID());
+    if (itr == state->ActivePets.end())
+        return;
+
+    // the creature can't be seen in the world until the battle is over
+    itr->second.InBattle = true;
     creature->ForcedDespawn();
-    creature->SetRespawnTime(MONTH);
-    creature->RemoveCorpse(false);
 }
 
-void BattlePetSpawnMgr::LeftBattle(Creature* creature, bool killed)
+void BattlePetSpawnMgr::LeftBattle(uint32 mapId, ObjectGuid guid, bool killed)
 {
-    // wild pet battle defeated player or pet battle was abandoned
+    MapState* state = GetMapState(mapId);
+    if (!state)
+        return;
+
+    // the creature is gone if its grid was unloaded during the battle
+    auto itr = state->ActivePets.find(guid);
+    if (itr == state->ActivePets.end())
+        return;
+
+    Map* map = sMapMgr->FindBaseMap(mapId);
+    Creature* creature = map ? map->GetCreature(guid) : nullptr;
+    if (!creature)
+        return;
+
     if (!killed)
     {
-        auto battlePet = GetWildBattlePet(creature);
-        if (!battlePet)
-            return;
-
-        battlePet->SetCurrentHealth(battlePet->GetMaxHealth());
-
-        // respawn wild battle pet in the world
+        // the wild battle pet has defeated the player or the battle was abandoned
         creature->Respawn(true);
+
+        itr = state->ActivePets.find(guid);
+        if (itr != state->ActivePets.end())
+            itr->second.InBattle = false;
+        return;
     }
+
+    ReleaseBattlePet(*state, map, guid);
+
+    if (creature->GetSpawnId())
+        StartRespawn(creature);
     else
-    {
-        uint32 zoneId = creature->GetZoneId();
-        uint32 mapId = creature->GetMapId();
-
-        // remove battle pet and allow spawning of orginal creature
-        for (auto &spawnTemplate : m_battlePetMapPools[mapId][zoneId].m_spawnTemplates)
-            for (auto &creatureRelation : spawnTemplate.CreaturesRelation)
-                if (creatureRelation.second == creature->GetGUID())
-                    m_battlePetMapPools[mapId][zoneId].RemoveCreature(creature->GetMap(), creatureRelation.first, &spawnTemplate);
-    }
+        creature->AddObjectToRemoveList();
 }
 
-// -------------------------------------------------------------------------------
-
-void BattlePetSpawnZoneMgr::PopulateZone(Map* map)
+void BattlePetSpawnMgr::MakeWildBattlePet(MapState& state, Creature* creature, Pool* pool, ObjectGuid replacedCreature /*= ObjectGuid::Empty*/)
 {
-    for (auto &spawnTemplate : m_spawnTemplates)
-    {
-        // check if too many of one type of battle pet has spawned in the zone
-        if (spawnTemplate.Max <= spawnTemplate.CreaturesRelation.size())
-            continue;
+    ActivePet& activePet = state.ActivePets[creature->GetGUID()];
+    activePet.BattlePet = GenerateBattlePet(*pool);
+    activePet.ParentPool = pool;
+    activePet.ReplacedCreature = replacedCreature;
+    activePet.InBattle = false;
 
-        // check if there are creatures to replace
-        if (!spawnTemplate.CreaturesReadyForReplace.size())
-            continue;
-
-        // replace all creatures
-        for (auto &replacement : spawnTemplate.CreaturesReadyForReplace)
-            SpawnCreature(map, replacement, &spawnTemplate);
-
-        spawnTemplate.CreaturesReadyForReplace.clear();
-    }
+    UpdateCreature(creature, activePet.BattlePet);
 }
 
-void BattlePetSpawnZoneMgr::DepopulateZone(Map* map)
+void BattlePetSpawnMgr::UpdateCreature(Creature* creature, WildBattlePet const& battlePet)
 {
-    // remove all wild battle pets from the zone
-    for (auto &spawnTemplate : m_spawnTemplates)
-        for (auto &relationTemplate : spawnTemplate.CreaturesRelation)
-            RemoveCreature(map, relationTemplate.first, &spawnTemplate);
-}
-
-// called when a creature is added to the zone
-void BattlePetSpawnZoneMgr::OnAddToZone(Creature* creature)
-{
-    for (auto&& spawnTemplate : m_spawnTemplates)
-    {
-        // if creature isn't in the replacement queue, add it
-        if (spawnTemplate.Entry == creature->GetEntry() &&
-            spawnTemplate.CreaturesReadyForReplace.find(creature->GetGUID()) == spawnTemplate.CreaturesReadyForReplace.end())
-            spawnTemplate.CreaturesReadyForReplace.insert(creature->GetGUID());
-    }
-}
-
-// called when a creature is removed from the zone
-void BattlePetSpawnZoneMgr::OnRemoveFromZone(Creature* creature)
-{
-    for (auto&& spawnTemplate : m_spawnTemplates)
-    {
-        // if creature is in the replacement queue, remove it
-        if (spawnTemplate.Entry == creature->GetEntry() &&
-            spawnTemplate.CreaturesReadyForReplace.find(creature->GetGUID()) != spawnTemplate.CreaturesReadyForReplace.end())
-            spawnTemplate.CreaturesReadyForReplace.erase(creature->GetGUID());
-    }
-}
-
-void BattlePetSpawnZoneMgr::OnRespawn(Creature* creature, BattlePet* battlePet)
-{
-    ASSERT(battlePet);
-
-    // update wild battle pet flags
     creature->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_WILDPET_CAPTURABLE);
     creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
-    creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC);
+    creature->SetUInt32Value(UNIT_FIELD_WILD_BATTLE_PET_LEVEL, battlePet.Level);
 }
 
-void BattlePetSpawnZoneMgr::SpawnCreature(Map* map, ObjectGuid guid, BattlePetSpawnTemplate* spawnTemplate)
+void BattlePetSpawnMgr::ReplaceCreatures(MapState& state, Map* map)
 {
-    if (!spawnTemplate)
-        return;
-
-    // check if too many of this type of battle pet has spawned in the zone
-    if (spawnTemplate->Max <= spawnTemplate->CreaturesRelation.size())
-        return;
-
-    // make sure creature that is being replaced exists in the world
-    auto creature = map->GetCreature(guid);
-    if (!creature)
-        return;
-
-    // this also checked when loading spawn templates from database
-    auto speciesEntry = sBattlePetSpeciesStore.LookupEntry(spawnTemplate->Species);
-    if (!speciesEntry)
-        return;
-
-    // initialise replacement creature
-    Creature* replacementCreature = new Creature();
-    replacementCreature->m_isTempWorldObject = true;
-
-    if (!replacementCreature->Create(map->GenerateLowGuid<HighGuid::Unit>(), creature->GetMap(), creature->GetPhaseMask(),
-        speciesEntry->NpcId, 0, 0, creature->m_positionX, creature->m_positionY, creature->m_positionZ, creature->GetOrientation()))
+    for (auto&& zone : state.Zones)
     {
-        // something went wrong, delete newly created creature
-        delete replacementCreature;
-        return;
-    }
-
-    // apply random movement to replacement creature
-    replacementCreature->SetWanderDistance(20.0f);
-    replacementCreature->SetDefaultMovementType(RANDOM_MOTION_TYPE);
-    replacementCreature->Respawn(true);
-
-    // generate battle pet information for replacement creature
-    uint8 breed   = sObjectMgr->BattlePetGetRandomBreed(spawnTemplate->Species);
-    uint8 quality = sObjectMgr->BattlePetGetRandomQuality(spawnTemplate->Species);
-    uint8 level   = urand(spawnTemplate->MinLevel, spawnTemplate->MaxLevel);
-
-    auto battlePet = new BattlePet(0, spawnTemplate->Species, speciesEntry->FamilyId, level, quality, breed);
-    battlePet->InitialiseAbilities(true);
-
-    spawnTemplate->WildBattlePetInfo[replacementCreature->GetGUID()] = battlePet;
-
-    // update replacement creature
-    replacementCreature->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_WILDPET_CAPTURABLE);
-    replacementCreature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
-    replacementCreature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC);
-    replacementCreature->SetUInt32Value(UNIT_FIELD_WILD_BATTLE_PET_LEVEL, level);
-
-    creature->GetMap()->AddToMap(replacementCreature);
-
-    // despawn replaced creature
-    creature->ForcedDespawn();
-    creature->SetRespawnTime(MONTH);
-    creature->RemoveCorpse(false);
-
-    spawnTemplate->CreaturesRelation[creature->GetGUID()] = replacementCreature->GetGUID();
-}
-
-void BattlePetSpawnZoneMgr::RemoveCreature(Map* map, ObjectGuid guid, BattlePetSpawnTemplate* spawnTemplate)
-{
-    if (!spawnTemplate)
-        return;
-
-    // check if the creature was replaced by a wild battle pet
-    if (spawnTemplate->CreaturesRelation.find(guid) == spawnTemplate->CreaturesRelation.end())
-        return;
-
-    // make sure the creature that was replaced still exists in the world
-    auto creature = map->GetCreature(guid);
-    if (!creature)
-        return;
-
-    // make sure the creature that was the replacement still exists in the world
-    auto replacementCreature = map->GetCreature(spawnTemplate->CreaturesRelation[guid]);
-    if (!replacementCreature)
-        return;
-
-    {
-        // remove battle pet information
-        auto itr = spawnTemplate->WildBattlePetInfo.find(replacementCreature->GetGUID());
-        if (itr != spawnTemplate->WildBattlePetInfo.end())
+        for (auto&& poolPair : zone.second.Pools)
         {
-            delete itr->second;
-            spawnTemplate->WildBattlePetInfo.erase(itr);
+            Pool& pool = poolPair.second;
+            if (pool.Replaced >= pool.MaxReplaced || pool.Candidates.empty())
+                continue;
+
+            std::vector<Creature*> creatures;
+            for (auto&& guid : pool.Candidates)
+                if (state.ReplacedCreatures.find(guid) == state.ReplacedCreatures.end())
+                    if (Creature* creature = map->GetCreature(guid))
+                        if (creature->IsAlive() && !creature->IsInCombat())
+                            creatures.push_back(creature);
+
+            size_t count = std::min<size_t>(creatures.size(), pool.MaxReplaced - pool.Replaced);
+            for (size_t i = 0; i < count; ++i)
+            {
+                std::swap(creatures[i], creatures[urand(i, creatures.size() - 1)]);
+                ReplaceCreature(state, creatures[i], &pool);
+            }
         }
     }
+}
 
-    // remove replacement creature
-    replacementCreature->RemoveFromWorld();
-    replacementCreature->AddObjectToRemoveList();
+bool BattlePetSpawnMgr::ReplaceCreature(MapState& state, Creature* creature, Pool* pool)
+{
+    Map* map = creature->GetMap();
+    Position const position = creature->GetPosition();
 
-    spawnTemplate->CreaturesRelation.erase(spawnTemplate->CreaturesRelation[guid]);
+    Creature* replacement = new Creature();
+    if (!replacement->Create(map->GenerateLowGuid<HighGuid::Unit>(), map, creature->GetPhaseMask(), pool->Species->NpcId, 0, 0,
+        position.GetPositionX(), position.GetPositionY(), position.GetPositionZ(), position.GetOrientation()))
+    {
+        delete replacement;
+        return false;
+    }
 
-    // allow original creature to spawn again
-    creature->SetRespawnTime(creature->GetCreatureData()->spawntimesecs);
+    if (CreatureData const* data = creature->GetCreatureData())
+        if (data->phaseid)
+            replacement->SetPhased(data->phaseid, false, true);
+
+    replacement->SetHomePosition(position);
+
+    // the battle pet moves around like the critter, but doesn't follow its waypoints
+    if (creature->GetDefaultMovementType() != IDLE_MOTION_TYPE)
+    {
+        replacement->SetWanderDistance(creature->GetWanderDistance() > 0.0f ? creature->GetWanderDistance() : 5.0f);
+        replacement->SetDefaultMovementType(RANDOM_MOTION_TYPE);
+    }
+
+    if (!map->AddToMap(replacement))
+    {
+        delete replacement;
+        return false;
+    }
+
+    MakeWildBattlePet(state, replacement, pool, creature->GetGUID());
+    state.ReplacedCreatures[creature->GetGUID()] = replacement->GetGUID();
+    ++pool->Replaced;
+
+    // the critter stays away as long as its battle pet exists, see CanRespawn
+    creature->ForcedDespawn();
+    return true;
+}
+
+// forgets the battle pet of a creature and lets the critter come back that was replaced by it
+void BattlePetSpawnMgr::ReleaseBattlePet(MapState& state, Map* map, ObjectGuid guid)
+{
+    auto itr = state.ActivePets.find(guid);
+    if (itr == state.ActivePets.end())
+        return;
+
+    Pool* pool = itr->second.ParentPool;
+    ObjectGuid replacedCreature = itr->second.ReplacedCreature;
+    state.ActivePets.erase(itr);
+
+    if (!pool->ReplacesCreature)
+        return;
+
+    --pool->Replaced;
+
+    if (!replacedCreature)
+        return;
+
+    state.ReplacedCreatures.erase(replacedCreature);
+
+    if (Creature* creature = map->GetCreature(replacedCreature))
+        StartRespawn(creature);
 }
