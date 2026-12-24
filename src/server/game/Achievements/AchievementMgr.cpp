@@ -3879,8 +3879,10 @@ bool AchievementMgr::AdditionalRequirementsSatisfied(ModifierTreeNode const* tre
                 return count >= reqValue;
             }
             case ACHIEVEMENT_CRITERIA_ADDITIONAL_CONDITION_PET_BATTLE_AGAINST_TAMER:
-                // Not Impemented
-                return false;
+            {
+                PetBattle* battle = sPetBattleSystem->GetPlayerPetBattle(referencePlayer->GetGUID());
+                return battle && battle->IsTrainerBattle() && battle->Opponent()->GetTrainerEntry() == reqValue;
+            }
             case ACHIEVEMENT_CRITERIA_ADDITIONAL_CONDITION_NEED_CHALLENGE_MEDAL:
                 return miscValue2 >= reqValue;
             case ACHIEVEMENT_CRITERIA_ADDITIONAL_CONDITION_BATTLE_PET_QUALITY:
@@ -3899,8 +3901,13 @@ bool AchievementMgr::AdditionalRequirementsSatisfied(ModifierTreeNode const* tre
             }
             case ACHIEVEMENT_CRITERIA_ADDITIONAL_CONDITION_PET_BATTLE_PVP:
             {
-                // Not implemented
-                return false;
+                PetBattle* battle = sPetBattleSystem->GetPlayerPetBattle(referencePlayer->GetGUID());
+                if (!battle)
+                    return false;
+                // 1 - any battle against a player, 0 - only through "Find Battle"
+                if (!reqValue)
+                    return battle->GetType() == PET_BATTLE_TYPE_PVP_MATCHMAKING;
+                return battle->GetType() != PET_BATTLE_TYPE_PVE;
             }
             case ACHIEVEMENT_CRITERIA_ADDITIONAL_CONDITION_BATTLE_PET_SPECIES:
                 return miscValue1 == reqValue;

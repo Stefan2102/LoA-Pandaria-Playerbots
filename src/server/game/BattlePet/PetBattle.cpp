@@ -524,6 +524,8 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
 
     for (auto team : m_teams)
     {
+        bool petDied = std::any_of(team->BattlePets.begin(), team->BattlePets.end(), [](BattlePet* battlePet) { return !battlePet->IsAlive(); });
+
         // this also makes the pets forget everything about the battle
         if (team == m_winningTeam && team->GetOwner())
             AwardPets(team);
@@ -546,15 +548,15 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
             if (m_winningTeam == team && GetType() == PET_BATTLE_TYPE_PVE)
                 SaveCagedPet(player);
 
+            // must happen first, this battle doesn't count for a streak without dead pets
+            if (petDied)
+                player->ResetCriterias(CRITERIA_RESET_TYPE_BATTLE_PET_DIED, 0);
+
             if (team == m_winningTeam)
             {
-                // Idk how this supposed to work. Comments on wowhead say what: only frist pet, non-pvp, don't swap pet.
-                // At current time it's uselss because in pve battles opponenet is a single pet. But nevertheless...
-                uint32 familyMask = 0;
-                if (GetType() == PET_BATTLE_TYPE_PVE)
-                    for (auto&& pet : Opponent()->BattlePets)
-                        familyMask |= (1 << pet->GetFamilty());
-                player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_PET_BATTLE, 1, familyMask, 0, player);
+                // the first pet of the enemy decides about the species and the family
+                auto enemy = lostTeam->BattlePets.front();
+                player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_PET_BATTLE, enemy->GetSpecies(), uint32(1 << enemy->GetFamilty()), 0, player);
                 GiveVictoryCredit(player);
             }
             else
