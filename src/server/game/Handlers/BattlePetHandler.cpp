@@ -17,6 +17,7 @@
 
 #include "PetBattle.h"
 #include "BattlePetMgr.h"
+#include "Chat.h"
 #include "Common.h"
 #include "DB2Enums.h"
 #include "DB2Stores.h"
@@ -28,57 +29,78 @@
 #include "WorldPacket.h"
 #include "BattlePetSpawnMgr.h"
 
-void WorldSession::HandlePetBattleStartPvpMatchmaking(WorldPacket& recvData)
+void WorldSession::HandlePetBattleStartPvpMatchmaking(WorldPacket& /*recvData*/)
 {
-    TC_LOG_DEBUG("network", "WORLD: Received CMSG_PET_BATTLE_START_PVP_MATCHMAKING");
+    if (!sWorld->getBoolConfig(CONFIG_PET_BATTLES_ENABLED))
+    {
+        ChatHandler(this).SendSysMessage("Pet battles are disabled");
+        SendPetBattleQueueStatus(time(nullptr), PET_BATTLE_QUEUE_STATUS_JOIN_FAILED, 0, 0);
+        return;
+    }
 
-    WorldPacket data(SMSG_PET_BATTLE_QUEUE_STATUS, 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 8 + 1);
+    sPetBattleSystem->JoinQueue(GetPlayer());
+}
 
-    //CliRideTicket.RequesterGuid
+void WorldSession::HandlePetBattleStopPvpMatchmaking(WorldPacket& recvData)
+{
+    // the ticket, a player can only have one
+    recvData.rfinish();
+
+    sPetBattleSystem->LeaveQueue(GetPlayer());
+}
+
+void WorldSession::HandlePetBattleQueueProposeMatchResult(WorldPacket& recvData)
+{
+    bool accepted = recvData.ReadBit();
+
+    sPetBattleSystem->AnswerQueueProposal(GetPlayer(), accepted);
+}
+
+void WorldSession::SendPetBattleQueueStatus(uint32 joinTime, uint32 status, uint32 averageWaitTime, uint32 waitTime, std::vector<uint32> const& slotResults /*= {}*/)
+{
     ObjectGuid guid = GetPlayer()->GetGUID();
+
+    WorldPacket data(SMSG_PET_BATTLE_QUEUE_STATUS, 4 + 8 + 6 * 4 + slotResults.size() * 4);
 
     data.WriteBit(guid[7]);
     data.WriteBit(guid[2]);
     data.WriteBit(guid[6]);
     data.WriteBit(guid[1]);
-    data.WriteBit(0); // 20 hasAverageWaitTime
+    data.WriteBit(1);                                   // has average wait time
     data.WriteBit(guid[4]);
-    data.WriteBits(0, 22);
+    data.WriteBits(slotResults.size(), 22);
     data.WriteBit(guid[0]);
-    data.WriteBit(0); // 48 hasClientWaitTime
+    data.WriteBit(1);                                   // has wait time
     data.WriteBit(guid[3]);
     data.WriteBit(guid[5]);
-
     data.FlushBits();
+
     data.WriteByteSeq(guid[2]);
     data.WriteByteSeq(guid[4]);
-    data << uint32(0); // 72 CliRideTicket.Time
+    data << uint32(joinTime);                           // ticket time
     data.WriteByteSeq(guid[3]);
-    data << uint32(1); // 24 Status // ERR_PETBATTLE_QUEUE_ status, 1 = ERR_PETBATTLE_QUEUE_QUEUED
+    data << uint32(status);
     data.WriteByteSeq(guid[6]);
-    //if (hasClientWaitTime)
-    //data << uint32(0) // 44
+    data << uint32(waitTime);
     data.WriteByteSeq(guid[1]);
-    data << uint32(0); // 68 CliRideTicket.Type
+    data << uint32(3);                                  // ticket type
     data.WriteByteSeq(guid[5]);
     data.WriteByteSeq(guid[7]);
-    data << uint32(0); // 64 CliRideTicket.Id
+    data << uint32(1);                                  // ticket id
     data.WriteByteSeq(guid[0]);
 
-    for (uint8 i = 0; i < 3; i++)
-        data << uint32(1); // SlotResult
+    for (uint32 result : slotResults)
+        data << uint32(result);
 
-    //if (hasAverageWaitTime)
-    // data << uint32(0); // 16
+    data << uint32(averageWaitTime);
 
     SendPacket(&data);
-
 }
 
-void WorldSession::HandlePetBattleStopPvpMatchmaking(WorldPacket& recvData)
+void WorldSession::SendPetBattleQueueProposeMatch()
 {
-    TC_LOG_DEBUG("network", "WORLD: Received CMSG_PET_BATTLE_STOP_PVP_MATCHMAKING");
-    //CliRideTicket
+    WorldPacket data(SMSG_PET_BATTLE_QUEUE_PROPOSE_MATCH, 0);
+    SendPacket(&data);
 }
 
 void WorldSession::HandleBattlePetDelete(WorldPacket& recvData)
@@ -669,8 +691,6 @@ void WorldSession::HandlePetBattleInput(WorldPacket& recvData)
     team->SetPendingMove(moveType, abilityId, battlePet);
 }
 
-#include "Chat.h"
-
 void WorldSession::HandlePetBattleRequestWild(WorldPacket& recvData)
 {
     if (!sWorld->getBoolConfig(CONFIG_PET_BATTLES_ENABLED))
@@ -847,6 +867,9 @@ void WorldSession::HandlePetBattleSetFrontPet(WorldPacket& recvData)
 void WorldSession::HandlePetBattleFinalNotify(WorldPacket& /*recvData*/)
 {
     SendPetBattleFinished();
+
+    // the player has seen the result of a queued battle
+    sPetBattleSystem->ReturnPlayer(GetPlayer());
 }
 
 void WorldSession::SendPetBattleFinished()

@@ -709,11 +709,14 @@ void WorldSession::LogoutPlayer(bool save)
             }
         }
 
-        // forfeit any pet battle in progress, the health of the pets must be saved after it
-        sPetBattleSystem->PlayerLogout(_player);
-
         // Repop at GraveYard or other player far teleport will prevent saving player because of not present map
         // Teleport player immediately for correct player save
+        while (_player->IsBeingTeleportedFar())
+            HandleMoveWorldportAck();
+
+        // Forfeit any pet battle in progress, the health of the pets must be saved after it.
+        // This can also teleport the player back to the place before the battle.
+        sPetBattleSystem->PlayerLogout(_player);
         while (_player->IsBeingTeleportedFar())
             HandleMoveWorldportAck();
 

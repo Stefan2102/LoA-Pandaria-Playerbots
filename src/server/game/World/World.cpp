@@ -2346,6 +2346,9 @@ void World::SetInitialWorldSettings()
     TC_LOG_INFO("server.loading", "Loading pet battle trainer teams...");
     sObjectMgr->LoadPetBattleTrainerTeams();                     // must be before LoadSmartAIFromDB()
 
+    TC_LOG_INFO("server.loading", "Loading pet battle positions...");
+    sObjectMgr->LoadPetBattlePvpPositions();
+
     TC_LOG_INFO("server.loading", "Loading SmartAI scripts...");
     sSmartScriptMgr->LoadSmartAIFromDB();
 

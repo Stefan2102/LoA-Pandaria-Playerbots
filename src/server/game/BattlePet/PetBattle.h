@@ -30,7 +30,13 @@ enum PetBattleMisc
 
     PET_BATTLE_PVP_ROUND_TIME               = 30000,    // time to make a move in a battle between players
     PET_BATTLE_MAX_WALK_TIME                = 5000,     // time to reach the place of the battle
+    PET_BATTLE_MAX_TELEPORT_TIME            = 60000,    // the same for players from the queue, who come from anywhere
     PET_BATTLE_DUEL_REQUEST_TIME            = 70,       // seconds, the client already gives up after 60
+    PET_BATTLE_RESULT_TIME                  = 60,       // seconds to look at the result before the way back from a queued battle
+
+    PET_BATTLE_QUEUE_UPDATE_TIMER           = 1000,
+    PET_BATTLE_QUEUE_ANSWER_TIME            = 60,       // seconds to accept a proposed battle
+    PET_BATTLE_QUEUE_MAX_LEVEL_DIFFERENCE   = 5         // between the sums of the pet levels of both teams
 };
 
 float const PET_BATTLE_DUEL_DISTANCE = 10.0f;
@@ -368,6 +374,35 @@ enum PetBattleRoundResult
     PET_BATTLE_ROUND_RESULT_CATCH_OR_KILL   = 3
 };
 
+// sent in SMSG_PET_BATTLE_QUEUE_STATUS
+enum PetBattleQueueStatus
+{
+    PET_BATTLE_QUEUE_STATUS_QUEUED              = 1,
+    PET_BATTLE_QUEUE_STATUS_UPDATE              = 2,    // only new waiting times
+    PET_BATTLE_QUEUE_STATUS_ALREADY_QUEUED      = 3,
+    PET_BATTLE_QUEUE_STATUS_JOIN_FAILED         = 4,
+    PET_BATTLE_QUEUE_STATUS_SLOTS               = 5,    // at least one slot can't be used, see PetBattleQueueSlotResult
+    PET_BATTLE_QUEUE_STATUS_NEUTRAL             = 7,    // no faction yet
+    PET_BATTLE_QUEUE_STATUS_MATCH_STARTS        = 8,
+    PET_BATTLE_QUEUE_STATUS_DECLINED            = 9,
+    PET_BATTLE_QUEUE_STATUS_OPPONENT_DECLINED   = 10,   // back to the queue
+    PET_BATTLE_QUEUE_STATUS_NO_ANSWER           = 11,
+    PET_BATTLE_QUEUE_STATUS_REMOVED             = 12,
+    PET_BATTLE_QUEUE_STATUS_OPPONENT_REMOVED    = 14,   // back to the queue
+    PET_BATTLE_QUEUE_STATUS_IN_BATTLE           = 20
+};
+
+enum PetBattleQueueSlotResult
+{
+    PET_BATTLE_QUEUE_SLOT_OK                    = 0,
+    PET_BATTLE_QUEUE_SLOT_LOCKED                = 1,
+    PET_BATTLE_QUEUE_SLOT_EMPTY                 = 2,
+    PET_BATTLE_QUEUE_SLOT_NO_SPECIES            = 4,
+    PET_BATTLE_QUEUE_SLOT_CANT_BATTLE           = 5,
+    PET_BATTLE_QUEUE_SLOT_DEAD                  = 7,
+    PET_BATTLE_QUEUE_SLOT_NO_PET                = 8
+};
+
 enum PetBattleTrapStatus
 {
     PET_BATTLE_TRAP_STATUS_DISABLED             = 0,
@@ -466,6 +501,7 @@ public:
     uint32 GetRound() const { return m_round; }
     uint16 GetRemainingRoundTime() const;               // in seconds
     PetBattleState GetState() const { return m_state; }
+    bool IsEnding() const { return m_ending; }
     uint8 GetRoundResult() const { return HasDeadFrontPet() ? PET_BATTLE_ROUND_RESULT_CATCH_OR_KILL : PET_BATTLE_ROUND_RESULT_NORMAL; }
     bool HasDeadFrontPet() const;
     bool IsTrainerBattle() const { return Opponent()->IsTrainer(); }
@@ -512,6 +548,7 @@ private:
     uint8 m_type;
     PetBattleRequest m_request;                         // place of the battle
     PetBattleState m_state = PetBattleState::Created;
+    bool m_ending = false;                              // the players leave the battle, it is removed soon
     bool m_started = false;                             // the players know about the battle
     uint32 m_timer = 0;                                 // time since the players have to do something
     uint32 m_round = 0;
@@ -561,6 +598,27 @@ struct PetBattleDuelRequest
 //           challenger
 typedef std::map<ObjectGuid, PetBattleDuelRequest> PetBattleDuelRequestStore;
 
+struct PetBattleQueueTicket
+{
+    time_t JoinTime = 0;
+    uint32 Team = 0;
+    uint32 LevelSum = 0;
+    ObjectGuid Match;                                   // proposed opponent
+    time_t ProposeTime = 0;
+    bool Accepted = false;
+};
+
+typedef std::map<ObjectGuid, PetBattleQueueTicket> PetBattleQueueStore;
+
+// place where a player was before a queued battle
+struct PetBattleReturnPosition
+{
+    WorldLocation Position;
+    time_t ReturnTime = 0;                              // 0 during the battle
+};
+
+typedef std::map<ObjectGuid, PetBattleReturnPosition> PetBattleReturnPositionStore;
+
 class PetBattleSystem
 {
 public:
@@ -580,6 +638,11 @@ public:
 
     void RequestDuel(Player* challenger, PetBattleRequest& request);
     void AnswerDuel(Player* player, ObjectGuid guid, bool canceled);
+
+    void JoinQueue(Player* player);
+    void LeaveQueue(Player* player);
+    void AnswerQueueProposal(Player* player, bool accepted);
+    void ReturnPlayer(Player* player, time_t delay = 0);
 
     void PreparePlayer(Player* player, Unit* opponent, G3D::Vector3 const& opponentPosition);
     void PlayerLogout(Player* player);
@@ -604,6 +667,16 @@ private:
     void RemoveDuelRequests(ObjectGuid guid);
     void RemoveExpiredDuelRequests();
 
+    uint32 CheckQueueSlots(Player* player, std::vector<uint32>& results);
+    bool IsReadyForQueuedBattle(Player* player);
+    void UpdateQueue();
+    void ProposeQueuedBattle(ObjectGuid guid, ObjectGuid opponentGuid);
+    void StartQueuedBattle(ObjectGuid guid, ObjectGuid opponentGuid);
+    void SendQueueStatus(ObjectGuid guid, uint32 status);
+    void RequeuePlayer(ObjectGuid guid, uint32 status);
+    void RemoveFromQueue(ObjectGuid guid, uint32 status);
+    void ReturnPlayers();
+
     uint32 m_globalPetBattleId;
     PetBattleStore m_petBattles;                        // contains battle ids to pet battle instances
     PlayerPetBattleStore m_playerPetBattles;            // contains player GUIDs to battle ids
@@ -612,6 +685,13 @@ private:
     PetBattleRemoveStore m_petBattlesToRemove;
 
     PetBattleDuelRequestStore m_duelRequests;           // challenges that wait for an answer
+
+    PetBattleQueueStore m_queue;
+    uint32 m_queueTimer = 0;
+    uint64 m_queueWaitTime = 0;                         // of all players that got a battle
+    uint32 m_queueBattles = 0;
+
+    PetBattleReturnPositionStore m_returnPositions;
 };
 
 #define sPetBattleSystem PetBattleSystem::instance()

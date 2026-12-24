@@ -950,6 +950,7 @@ enum OpcodeServer : uint16
     SMSG_PET_BATTLE_FINISHED                                     = 0x04BB,
     SMSG_PET_BATTLE_FIRST_ROUND                                  = 0x0613,
     SMSG_PET_BATTLE_PVP_CHALLENGE                                = 0x1E0B,
+    SMSG_PET_BATTLE_QUEUE_PROPOSE_MATCH                          = 0x1202,
     SMSG_PET_BATTLE_REQUEST_FAILED                               = 0x022F,
     SMSG_PET_BATTLE_ROUND_RESULT                                 = 0x0C1A,
     SMSG_PET_CAST_FAILED                                         = 0x149B,

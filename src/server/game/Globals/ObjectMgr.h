@@ -652,6 +652,15 @@ struct PetBattleTrainerPet
 
 typedef std::vector<PetBattleTrainerPet> PetBattleTrainerTeam;
 
+// place for a pet battle between two players from the queue
+struct PetBattlePvpPosition
+{
+    uint32 MapId;
+    G3D::Vector3 Teams[2];
+    G3D::Vector3 Origin;
+    float Facing;
+};
+
 typedef std::multimap<uint32, uint32> QuestRelations; // unit/go -> quest
 typedef std::multimap<uint32, uint32> QuestRelationsReverse; // quest -> unit/go
 
@@ -1367,6 +1376,9 @@ class ObjectMgr
         void LoadBattlePetQualityData();
         void LoadBattlePetItemToSpeciesData();
         void LoadPetBattleTrainerTeams();
+        void LoadPetBattlePvpPositions();
+
+        std::vector<PetBattlePvpPosition> const& GetPetBattlePvpPositions() const { return _petBattlePvpPositionStore; }
 
         // pets of a creature that players can challenge to a pet battle, nullptr if it isn't a trainer
         std::unordered_map<uint32, PetBattleTrainerTeam> const& GetPetBattleTrainerTeams() const { return _petBattleTrainerTeamStore; }
@@ -1930,6 +1942,7 @@ class ObjectMgr
         BattlePetQualityXSpeciesMap _battlePetQualityXSpeciesStore;
         BattlePetItemToSpeciesMap _battlePetItemToSpeciesStore;
         std::unordered_map<uint32, PetBattleTrainerTeam> _petBattleTrainerTeamStore;
+        std::vector<PetBattlePvpPosition> _petBattlePvpPositionStore;
 
     private:
         void LoadScripts(ScriptsType type);

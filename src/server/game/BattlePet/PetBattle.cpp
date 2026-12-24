@@ -450,9 +450,11 @@ PetBattle::PetBattle(uint32 battleId, PetBattleRequest const& request)
     m_request.Challenger = nullptr;
     m_request.Opponent = nullptr;
 
-    for (auto&& team : m_teams)
-        if (Player* player = team->GetOwner())
-            SendFinalizeLocation(player);
+    // players from the queue aren't there yet
+    if (m_type != PET_BATTLE_TYPE_PVP_MATCHMAKING)
+        for (auto&& team : m_teams)
+            if (Player* player = team->GetOwner())
+                SendFinalizeLocation(player);
 }
 
 PetBattle::~PetBattle()
@@ -462,7 +464,7 @@ PetBattle::~PetBattle()
         delete m_teams[i];
 }
 
-// Players walk to their place before a duel. Returns true once all of them are there.
+// Players walk to their place before a duel, or are teleported to it from the queue. Returns true once all of them are there.
 bool PetBattle::PlacePlayers()
 {
     if (GetType() == PET_BATTLE_TYPE_PVE)
@@ -474,12 +476,20 @@ bool PetBattle::PlacePlayers()
         if (team->IsPlaced())
             continue;
 
+        // the battle begins with the next update
+        placed = false;
+
         Player* player = team->GetOwner();
-        if (!player->movespline->Finalized() && m_timer < PET_BATTLE_MAX_WALK_TIME)
+        if (GetType() == PET_BATTLE_TYPE_PVP_MATCHMAKING)
         {
-            placed = false;
-            continue;
+            // still loading
+            if (!player->IsInWorld() || player->IsBeingTeleported())
+                continue;
+
+            SendFinalizeLocation(player);
         }
+        else if (!player->movespline->Finalized() && m_timer < PET_BATTLE_MAX_WALK_TIME)
+            continue;
 
         uint8 enemyTeam = !team->GetTeamIndex();
         sPetBattleSystem->PreparePlayer(player, m_teams[enemyTeam]->GetOwner(), m_request.TeamPositions[enemyTeam]);
@@ -492,6 +502,7 @@ bool PetBattle::PlacePlayers()
 // ends a battle between players that hasn't been shown to them yet
 void PetBattle::CancelBattle()
 {
+    m_ending = true;
     m_auras.clear();
     for (auto&& fieldStates : m_fieldStates)
         fieldStates.fill(0);
@@ -501,9 +512,14 @@ void PetBattle::CancelBattle()
         for (auto&& battlePet : team->BattlePets)
             battlePet->LeaveBattle();
 
+        // a player who hasn't arrived isn't rooted yet
         Player* player = team->GetOwner();
-        ReleasePlayer(player);
+        if (team->IsPlaced())
+            ReleasePlayer(player);
+        else
+            player->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_NPC);
         player->GetSession()->SendPetBattleRequestFailed(PET_BATTLE_REQUEST_FAILED);
+        sPetBattleSystem->ReturnPlayer(player);
     }
 
     m_state = PetBattleState::Finished;
@@ -584,6 +600,7 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
     }
 
     m_forfeited = forfeit;
+    m_ending = true;
 
     // if no winning team is specified, battle was forcefully ended
     m_winningTeam = nullptr;
@@ -647,6 +664,9 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
             else
                 // delayed battle end and statistics are displayed
                 SendFinalRound(player);
+
+            // earlier when the player closes the statistics
+            sPetBattleSystem->ReturnPlayer(player, m_winningTeam ? PET_BATTLE_RESULT_TIME : 0);
         }
 
         if (team->IsWild())
@@ -972,7 +992,12 @@ void PetBattle::Update(uint32 diff)
         // Immediatley after battle creation. We must init teams and wait while client chose (or confirm) the front pet
         case PetBattleState::Created:
             if (!PlacePlayers())
+            {
+                // somebody never arrived
+                if (m_timer >= PET_BATTLE_MAX_TELEPORT_TIME)
+                    CancelBattle();
                 break;
+            }
 
             m_started = true;
             m_timer = 0;
@@ -2234,6 +2259,14 @@ void PetBattleSystem::Update(uint32 diff)
         m_petBattlesToRemove.clear();
 
         RemoveExpiredDuelRequests();
+        ReturnPlayers();
+    }
+
+    m_queueTimer += diff;
+    if (m_queueTimer >= PET_BATTLE_QUEUE_UPDATE_TIMER)
+    {
+        m_queueTimer = 0;
+        UpdateQueue();
     }
 }
 
@@ -2610,11 +2643,323 @@ void PetBattleSystem::RemoveExpiredDuelRequests()
     }
 }
 
-// must be called before the player is saved, the battle changes the health of the pets
+// -------------------------------------------------------------------------------
+
+// All three slots must be ready for a battle. Returns the sum of the pet levels, or 0 if they aren't.
+uint32 PetBattleSystem::CheckQueueSlots(Player* player, std::vector<uint32>& results)
+{
+    auto& battlePetMgr = player->GetBattlePetMgr();
+
+    uint32 levelSum = 0;
+    bool ready = true;
+    for (uint8 i = 0; i < BATTLE_PET_MAX_LOADOUT_SLOTS; i++)
+    {
+        uint32 result = PET_BATTLE_QUEUE_SLOT_OK;
+        if (!battlePetMgr.HasLoadoutSlot(i))
+            result = PET_BATTLE_QUEUE_SLOT_LOCKED;
+        else if (!battlePetMgr.GetLoadoutSlot(i))
+            result = PET_BATTLE_QUEUE_SLOT_EMPTY;
+        else if (BattlePet* battlePet = battlePetMgr.GetBattlePet(battlePetMgr.GetLoadoutSlot(i)))
+        {
+            if (!battlePet->IsAlive())
+                result = PET_BATTLE_QUEUE_SLOT_DEAD;
+            else if (!sBattlePetSpeciesStore.LookupEntry(battlePet->GetSpecies()))
+                result = PET_BATTLE_QUEUE_SLOT_NO_SPECIES;
+            else if (HasBattlePetSpeciesFlag(battlePet->GetSpecies(), BATTLE_PET_FLAG_COMPANION))
+                result = PET_BATTLE_QUEUE_SLOT_CANT_BATTLE;
+
+            levelSum += battlePet->GetLevel();
+        }
+        else
+            result = PET_BATTLE_QUEUE_SLOT_NO_PET;
+
+        ready &= result == PET_BATTLE_QUEUE_SLOT_OK;
+        results.push_back(result);
+    }
+
+    return ready ? levelSum : 0;
+}
+
+void PetBattleSystem::JoinQueue(Player* player)
+{
+    std::vector<uint32> slotResults;
+    uint32 levelSum = CheckQueueSlots(player, slotResults);
+
+    uint32 status = PET_BATTLE_QUEUE_STATUS_QUEUED;
+    if (!levelSum)
+        status = PET_BATTLE_QUEUE_STATUS_SLOTS;
+    else if (player->GetRace() == RACE_PANDAREN_NEUTRAL)
+        status = PET_BATTLE_QUEUE_STATUS_NEUTRAL;
+    else if (m_queue.find(player->GetGUID()) != m_queue.end())
+        status = PET_BATTLE_QUEUE_STATUS_ALREADY_QUEUED;
+    else if (GetPlayerPetBattle(player->GetGUID()))
+        status = PET_BATTLE_QUEUE_STATUS_IN_BATTLE;
+
+    if (status == PET_BATTLE_QUEUE_STATUS_QUEUED)
+    {
+        PetBattleQueueTicket& ticket = m_queue[player->GetGUID()];
+        ticket.JoinTime = time(nullptr);
+        ticket.Team     = player->GetTeam();
+        ticket.LevelSum = levelSum;
+    }
+
+    player->GetSession()->SendPetBattleQueueStatus(time(nullptr), status, m_queueBattles ? m_queueWaitTime / m_queueBattles : 0, 0, slotResults);
+}
+
+void PetBattleSystem::LeaveQueue(Player* player)
+{
+    auto itr = m_queue.find(player->GetGUID());
+    if (itr == m_queue.end())
+        return;
+
+    if (itr->second.Match)
+        RequeuePlayer(itr->second.Match, PET_BATTLE_QUEUE_STATUS_OPPONENT_REMOVED);
+
+    RemoveFromQueue(player->GetGUID(), PET_BATTLE_QUEUE_STATUS_REMOVED);
+}
+
+void PetBattleSystem::SendQueueStatus(ObjectGuid guid, uint32 status)
+{
+    auto itr = m_queue.find(guid);
+    if (itr == m_queue.end())
+        return;
+
+    if (Player* player = ObjectAccessor::FindConnectedPlayer(guid))
+        player->GetSession()->SendPetBattleQueueStatus(itr->second.JoinTime, status, m_queueBattles ? m_queueWaitTime / m_queueBattles : 0,
+            time(nullptr) - itr->second.JoinTime);
+}
+
+// the proposed battle doesn't happen, but the player didn't cause it and keeps the place in the queue
+void PetBattleSystem::RequeuePlayer(ObjectGuid guid, uint32 status)
+{
+    auto itr = m_queue.find(guid);
+    if (itr == m_queue.end())
+        return;
+
+    itr->second.Match.Clear();
+    itr->second.Accepted = false;
+    SendQueueStatus(guid, status);
+}
+
+void PetBattleSystem::RemoveFromQueue(ObjectGuid guid, uint32 status)
+{
+    SendQueueStatus(guid, status);
+    m_queue.erase(guid);
+}
+
+void PetBattleSystem::UpdateQueue()
+{
+    time_t now = time(nullptr);
+
+    // proposed battles that nobody wanted to start
+    std::vector<ObjectGuid> expired;
+    for (auto&& itr : m_queue)
+        if (itr.second.Match && itr.second.ProposeTime + PET_BATTLE_QUEUE_ANSWER_TIME <= now)
+            expired.push_back(itr.first);
+
+    for (auto&& guid : expired)
+    {
+        if (m_queue[guid].Accepted)
+            RequeuePlayer(guid, PET_BATTLE_QUEUE_STATUS_OPPONENT_REMOVED);
+        else
+            RemoveFromQueue(guid, PET_BATTLE_QUEUE_STATUS_NO_ANSWER);
+    }
+
+    auto isWaiting = [this](PetBattleQueueStore::value_type const& entry)
+    {
+        return !entry.second.Match && !GetPlayerPetBattle(entry.first) && ObjectAccessor::FindPlayer(entry.first);
+    };
+
+    for (auto&& itr : m_queue)
+    {
+        if (!isWaiting(itr))
+            continue;
+
+        SendQueueStatus(itr.first, PET_BATTLE_QUEUE_STATUS_UPDATE);
+
+        // the strongest team of the same faction that isn't too different
+        PetBattleQueueStore::value_type const* opponent = nullptr;
+        for (auto&& other : m_queue)
+        {
+            if (other.first == itr.first || other.second.Team != itr.second.Team || !isWaiting(other))
+                continue;
+
+            if (std::abs(int32(other.second.LevelSum) - int32(itr.second.LevelSum)) > PET_BATTLE_QUEUE_MAX_LEVEL_DIFFERENCE)
+                continue;
+
+            if (!opponent || other.second.LevelSum > opponent->second.LevelSum)
+                opponent = &other;
+        }
+
+        if (opponent)
+            ProposeQueuedBattle(itr.first, opponent->first);
+    }
+}
+
+void PetBattleSystem::ProposeQueuedBattle(ObjectGuid guid, ObjectGuid opponentGuid)
+{
+    auto propose = [this](ObjectGuid player, ObjectGuid opponent)
+    {
+        PetBattleQueueTicket& ticket = m_queue[player];
+        ticket.Match       = opponent;
+        ticket.ProposeTime = time(nullptr);
+        ticket.Accepted    = false;
+        ObjectAccessor::FindPlayer(player)->GetSession()->SendPetBattleQueueProposeMatch();
+    };
+
+    propose(guid, opponentGuid);
+    propose(opponentGuid, guid);
+}
+
+void PetBattleSystem::AnswerQueueProposal(Player* player, bool accepted)
+{
+    auto itr = m_queue.find(player->GetGUID());
+    if (itr == m_queue.end() || !itr->second.Match)
+        return;
+
+    ObjectGuid opponentGuid = itr->second.Match;
+    if (!accepted)
+    {
+        RequeuePlayer(opponentGuid, PET_BATTLE_QUEUE_STATUS_OPPONENT_DECLINED);
+        RemoveFromQueue(player->GetGUID(), PET_BATTLE_QUEUE_STATUS_DECLINED);
+        return;
+    }
+
+    itr->second.Accepted = true;
+
+    auto opponent = m_queue.find(opponentGuid);
+    if (opponent != m_queue.end() && opponent->second.Accepted)
+        StartQueuedBattle(player->GetGUID(), opponentGuid);
+}
+
+bool PetBattleSystem::IsReadyForQueuedBattle(Player* player)
+{
+    // there is no way back into some instances
+    if (!player || player->IsBeingTeleported() || player->GetMap()->Instanceable())
+        return false;
+
+    std::vector<uint32> slotResults;
+    return CheckPlayer(player) == PET_BATTLE_REQUEST_OK && CheckQueueSlots(player, slotResults);
+}
+
+void PetBattleSystem::StartQueuedBattle(ObjectGuid guid, ObjectGuid opponentGuid)
+{
+    ObjectGuid guids[PET_BATTLE_MAX_TEAMS] = { guid, opponentGuid };
+    Player* players[PET_BATTLE_MAX_TEAMS];
+    bool ready[PET_BATTLE_MAX_TEAMS];
+    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+    {
+        players[i] = ObjectAccessor::FindPlayer(guids[i]);
+        ready[i] = IsReadyForQueuedBattle(players[i]);
+    }
+
+    auto const& positions = sObjectMgr->GetPetBattlePvpPositions();
+    if (!ready[0] || !ready[1] || positions.empty())
+    {
+        for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+        {
+            if (ready[i] && !positions.empty())
+                RequeuePlayer(guids[i], PET_BATTLE_QUEUE_STATUS_OPPONENT_REMOVED);
+            else
+                RemoveFromQueue(guids[i], PET_BATTLE_QUEUE_STATUS_REMOVED);
+        }
+        return;
+    }
+
+    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+    {
+        m_queueWaitTime += time(nullptr) - m_queue[guids[i]].JoinTime;
+        m_queueBattles++;
+
+        RemoveFromQueue(guids[i], PET_BATTLE_QUEUE_STATUS_MATCH_STARTS);
+        RemoveDuelRequests(guids[i]);
+    }
+
+    PetBattlePvpPosition const& position = Trinity::Containers::SelectRandomContainerElement(positions);
+
+    PetBattleRequest request;
+    request.Type = PET_BATTLE_TYPE_PVP_MATCHMAKING;
+    request.Challenger = players[0];
+    request.Opponent = players[1];
+    request.OpponentGuid = opponentGuid;
+    request.LocationResult = PET_BATTLE_REQUEST_OK;
+    request.BattleOrigin = position.Origin;
+    request.BattleFacing = position.Facing;
+    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+        request.TeamPositions[i] = position.Teams[i];
+
+    Create(request);
+
+    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+    {
+        WorldLocation oldPosition = players[i]->GetWorldLocation();
+        G3D::Vector3 const& own = position.Teams[i];
+        G3D::Vector3 const& enemy = position.Teams[!i];
+
+        // creatures there must not attack while the player is waiting
+        players[i]->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_NPC);
+        if (!players[i]->TeleportTo(position.MapId, own.x, own.y, own.z, Position::NormalizeOrientation(std::atan2(enemy.y - own.y, enemy.x - own.x))))
+        {
+            // nobody has seen the battle yet, this also sends back a player who is already on the way
+            GetPlayerPetBattle(guids[i])->EndBattle(nullptr);
+            return;
+        }
+
+        // a player who hasn't returned from the last battle yet goes back to the place before it
+        PetBattleReturnPosition& returnPosition = m_returnPositions.emplace(guids[i], PetBattleReturnPosition{ oldPosition }).first->second;
+        returnPosition.ReturnTime = 0;
+    }
+}
+
+// Sends a player back to the place before a queued battle. Other players stay where they are.
+void PetBattleSystem::ReturnPlayer(Player* player, time_t delay /*= 0*/)
+{
+    auto itr = m_returnPositions.find(player->GetGUID());
+    if (itr == m_returnPositions.end())
+        return;
+
+    // the battle still goes on
+    auto petBattle = GetPlayerPetBattle(player->GetGUID());
+    if (petBattle && !petBattle->IsEnding())
+        return;
+
+    itr->second.ReturnTime = time(nullptr) + delay;
+}
+
+void PetBattleSystem::ReturnPlayers()
+{
+    time_t now = time(nullptr);
+    for (auto itr = m_returnPositions.begin(); itr != m_returnPositions.end();)
+    {
+        Player* player = ObjectAccessor::FindConnectedPlayer(itr->first);
+        auto petBattle = GetPlayerPetBattle(itr->first);
+        bool inBattle = petBattle && !petBattle->IsEnding();
+        if (player && (inBattle || !itr->second.ReturnTime || itr->second.ReturnTime > now || !player->IsInWorld() || player->IsBeingTeleported()))
+        {
+            ++itr;
+            continue;
+        }
+
+        if (player)
+            player->TeleportTo(itr->second.Position);
+        itr = m_returnPositions.erase(itr);
+    }
+}
+
+// Must be called before the player is saved, the battle changes the health of the pets. The player can be teleported by this.
 void PetBattleSystem::PlayerLogout(Player* player)
 {
+    LeaveQueue(player);
     RemoveDuelRequests(player->GetGUID());
     ForfietBattle(player->GetGUID());
+
+    auto itr = m_returnPositions.find(player->GetGUID());
+    if (itr != m_returnPositions.end())
+    {
+        if (player->FindMap())
+            player->TeleportTo(itr->second.Position);
+        m_returnPositions.erase(itr);
+    }
 }
 
 void PetBattleSystem::Create(PetBattleRequest const& request)

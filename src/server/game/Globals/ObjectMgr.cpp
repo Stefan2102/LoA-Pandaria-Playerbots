@@ -10763,6 +10763,59 @@ void ObjectMgr::LoadPetBattleTrainerTeams()
     TC_LOG_INFO("server.loading", ">> Loaded %u pets of %u pet battle trainers in %u ms.", count, uint32(_petBattleTrainerTeamStore.size()), GetMSTimeDiffToNow(oldMSTime));
 }
 
+void ObjectMgr::LoadPetBattlePvpPositions()
+{
+    uint32 oldMSTime = getMSTime();
+
+    _petBattlePvpPositionStore.clear();
+
+    QueryResult result = WorldDatabase.Query("SELECT id, mapId, first_x, first_y, first_z, second_x, second_y, second_z, origin_x, origin_y, origin_z, facing FROM `battlepet_pvp_position` ORDER BY id");
+    if (!result)
+    {
+        TC_LOG_ERROR("server.loading", ">> Loaded 0 pet battle positions. DB table `battlepet_pvp_position` is empty.");
+        return;
+    }
+
+    do
+    {
+        Field* fields = result->Fetch();
+
+        uint32 id = fields[0].GetUInt32();
+
+        // a bit above the ground, the players are teleported there
+        auto getPosition = [fields](uint8 index)
+        {
+            return G3D::Vector3(fields[index].GetFloat(), fields[index + 1].GetFloat(), fields[index + 2].GetFloat() + 0.2f);
+        };
+
+        PetBattlePvpPosition position;
+        position.MapId    = fields[1].GetUInt32();
+        position.Teams[0] = getPosition(2);
+        position.Teams[1] = getPosition(5);
+        position.Origin   = getPosition(8);
+        position.Facing   = fields[11].GetFloat();
+
+        MapEntry const* mapEntry = sMapStore.LookupEntry(position.MapId);
+        if (!mapEntry || mapEntry->Instanceable())
+        {
+            TC_LOG_ERROR("sql.sql", "Position %u defined in `battlepet_pvp_position` has invalid map %u, skipped.", id, position.MapId);
+            continue;
+        }
+
+        if (!MapManager::IsValidMapCoord(position.MapId, position.Teams[0].x, position.Teams[0].y, position.Teams[0].z) ||
+            !MapManager::IsValidMapCoord(position.MapId, position.Teams[1].x, position.Teams[1].y, position.Teams[1].z))
+        {
+            TC_LOG_ERROR("sql.sql", "Position %u defined in `battlepet_pvp_position` has invalid coordinates, skipped.", id);
+            continue;
+        }
+
+        _petBattlePvpPositionStore.push_back(position);
+    }
+    while (result->NextRow());
+
+    TC_LOG_INFO("server.loading", ">> Loaded %u pet battle positions in %u ms.", uint32(_petBattlePvpPositionStore.size()), GetMSTimeDiffToNow(oldMSTime));
+}
+
 uint8 ObjectMgr::BattlePetGetRandomBreed(uint32 speciesId) const
 {
     for (auto mapCitr = _battlePetBreedXSpeciesStore.begin(); mapCitr != _battlePetBreedXSpeciesStore.end(); mapCitr++)

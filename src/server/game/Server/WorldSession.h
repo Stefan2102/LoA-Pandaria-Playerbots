@@ -1158,6 +1158,10 @@ class TC_GAME_API WorldSession
         void HandlePetBattleSetFrontPet(WorldPacket& recvData);
         void HandlePetBattleFinalNotify(WorldPacket& recvData);
 
+        void HandlePetBattleQueueProposeMatchResult(WorldPacket& recvData);
+
+        void SendPetBattleQueueStatus(uint32 joinTime, uint32 status, uint32 averageWaitTime, uint32 waitTime, std::vector<uint32> const& slotResults = {});
+        void SendPetBattleQueueProposeMatch();
         void SendPetBattleChallenge(ObjectGuid challenger, PetBattleRequest const& request);
         void SendPetBattleRequestFailed(uint8 reason);
         void SendPetBattleFinished();
