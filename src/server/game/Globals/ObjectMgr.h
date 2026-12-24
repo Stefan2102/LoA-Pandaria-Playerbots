@@ -642,6 +642,16 @@ struct QuestPOIData
 
 typedef std::unordered_map<uint32, QuestPOIData> QuestPOIContainer;
 
+struct PetBattleTrainerPet
+{
+    uint16 Species;
+    uint8 Level;
+    uint8 Quality;
+    uint8 Breed;
+};
+
+typedef std::vector<PetBattleTrainerPet> PetBattleTrainerTeam;
+
 typedef std::multimap<uint32, uint32> QuestRelations; // unit/go -> quest
 typedef std::multimap<uint32, uint32> QuestRelationsReverse; // quest -> unit/go
 
@@ -1356,6 +1366,14 @@ class ObjectMgr
         void LoadBattlePetBreedData();
         void LoadBattlePetQualityData();
         void LoadBattlePetItemToSpeciesData();
+        void LoadPetBattleTrainerTeams();
+
+        // pets of a creature that players can challenge to a pet battle, nullptr if it isn't a trainer
+        PetBattleTrainerTeam const* GetPetBattleTrainerTeam(uint32 creatureEntry) const
+        {
+            auto itr = _petBattleTrainerTeamStore.find(creatureEntry);
+            return itr != _petBattleTrainerTeamStore.end() ? &itr->second : nullptr;
+        }
 
         uint8 BattlePetGetRandomBreed(uint32 speciesId) const;
         uint8 BattlePetGetRandomQuality(uint32 speciesId) const;
@@ -1910,6 +1928,7 @@ class ObjectMgr
         BattlePetBreedXSpeciesMap _battlePetBreedXSpeciesStore;
         BattlePetQualityXSpeciesMap _battlePetQualityXSpeciesStore;
         BattlePetItemToSpeciesMap _battlePetItemToSpeciesStore;
+        std::unordered_map<uint32, PetBattleTrainerTeam> _petBattleTrainerTeamStore;
 
     private:
         void LoadScripts(ScriptsType type);

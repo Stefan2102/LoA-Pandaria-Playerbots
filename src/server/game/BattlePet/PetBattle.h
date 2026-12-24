@@ -50,7 +50,8 @@ enum PetBattleRequestReason
     PET_BATTLE_REQUEST_PET_ALL_DEAD                     = 15,
     PET_BATTLE_REQUEST_NEED_AT_LEAST_1_PET_IN_SLOT      = 16,
     PET_BATTLE_REQUEST_CODEX_LOCKED_BY_AN_ANOTHER_USER  = 17,
-    PET_BATTLE_REQUEST_TARGET_IN_A_BATTLEPET            = 18
+    PET_BATTLE_REQUEST_TARGET_IN_A_BATTLEPET            = 18,
+    PET_BATTLE_REQUEST_OK                               = 21    // also the location result of a usable battle location
 };
 
 // names extracted from 'FrameXML/SharedPetBattleTemplates.lua'
@@ -76,9 +77,9 @@ enum PetBattleAbilityProcType
 // used to track abilities that last multiple turns
 struct PetBattleActiveAbility
 {
-    uint32 AbilityId;
-    uint8 TurnsPassed;
-    uint8 TurnsTotal;
+    uint32 AbilityId = 0;
+    uint8 TurnsPassed = 0;
+    uint8 TurnsTotal = 0;
 };
 
 // -------------------------------------------------------------------------------
@@ -90,16 +91,14 @@ enum PetBattleMoveType
     PET_BATTLE_MOVE_TYPE_SWAP_OR_PASS                   = 2,
     PET_BATTLE_MOVE_TYPE_CATCH                          = 3,
     PET_BATTLE_MOVE_TYPE_LEAVE_PETBATTLE                = 4,
-    PET_BATTLE_MOVE_MAX                                 = 5,
-
-    PET_BATTLE_MOVE_TYPE_SWAP_DEAD_PET                  = 10,    // Server side only.
+    PET_BATTLE_MOVE_MAX                                 = 5
 };
 
 struct PendingRoundMove
 {
-    uint8 MoveType;
-    ::BattlePet* BattlePet;
-    uint32 AbilityId;
+    uint8 MoveType = PET_BATTLE_MOVE_TYPE_SWAP_OR_PASS;
+    ::BattlePet* BattlePet = nullptr;                   // swap target, no pet means the turn is passed
+    uint32 AbilityId = 0;
 };
 
 // -------------------------------------------------------------------------------
@@ -127,7 +126,13 @@ public:
     Player* GetOwner() const { return m_owner; }
     uint64 GetOwnerGuid() const { return m_ownerGuid; }
     Creature* GetWildBattlePet() const { return m_wildBattlePet; }
+    ObjectGuid GetCreatureGuid() const { return m_creatureGuid; }
+    uint32 GetTrainerEntry() const { return m_trainerEntry; }
+    uint32 GetTrainerDisplayId() const { return m_trainerDisplayId; }
     uint8 GetTeamIndex() const { return m_teamIndex; }
+
+    bool IsTrainer() const { return m_trainerEntry != 0; }
+    bool IsControlledByPlayer() const { return m_owner != nullptr; }
 
     int8 ConvertToGlobalIndex(int8 localPetIndex) const;
     int8 ConvertToLocalIndex(int8 globalPetIndex) const;
@@ -135,11 +140,13 @@ public:
     BattlePet* GetPet(uint32 index);
     BattlePet* GetActivePet() const { return m_activePet; }
     void SetActivePet(BattlePet* battlePet);
+    void SelectFrontPet(BattlePet* battlePet);
 
+    bool HasLivingPet() const;
     bool IsValidBattlePet(BattlePet* battlePet) const;
 
     void GetAvaliablePets(BattlePetStore &avaliablePets) const;
-    bool CanSwap(BattlePet* battlePet = nullptr, bool ignoreAlive = false) const;
+    bool CanSwap(BattlePet* battlePet = nullptr) const;
 
     bool HasMultipleTurnAbility() const;
 
@@ -156,6 +163,7 @@ public:
 
     void AddPlayer(Player* player);
     void AddWildBattlePet(Creature* creature);
+    void AddTrainer(Creature* trainer);
 
     void ResetActiveAbility();
 
@@ -165,7 +173,9 @@ public:
 
     void SetTurn(uint32 turn) { m_turn = turn; }
     uint32 GetTurn() const { return m_turn; }
+    void ReduceCooldowns();
     void TurnFinished();
+    void ChooseComputerMove();
 
     uint8 GetInputStatusFlags() const;
 
@@ -180,6 +190,10 @@ private:
     Player* m_owner = nullptr;
     uint64 m_ownerGuid = 0;
     Creature* m_wildBattlePet = nullptr;
+    ObjectGuid m_creatureGuid;                          // wild battle pet or trainer the team belongs to
+    uint32 m_trainerEntry = 0;
+    uint32 m_trainerDisplayId = 0;
+    std::vector<std::unique_ptr<BattlePet>> m_trainerPets;  // a trainer's pets only exist during the battle
     BattlePet* m_activePet = nullptr;
     PetBattleTeamIndex m_teamIndex;
     uint32 m_turn = 0;
@@ -322,6 +336,7 @@ enum class PetBattleState
     Created,
     WaitingForFrontPets,
     InProgress,
+    WaitingForReplacements,     // a front pet died and its player has to choose the next one
     Finished,
     Interrupted,        // Happens when another player attacks you while pet battle is active (action from map upadte, can't end battle right now)
 };
@@ -357,16 +372,17 @@ struct PetBattleRequest
 {
     // Data to read from packet
     ObjectGuid OpponentGuid;
-    uint32 LocationResult;                              // name dumped from client, use unknown
+    uint32 LocationResult = 0;                          // name dumped from client, use unknown
 
     G3D::Vector3 BattleOrigin;
     G3D::Vector3 TeamPositions[PET_BATTLE_MAX_TEAMS];
-    float BattleFacing;
+    float BattleFacing = 0.0f;
 
     // Data for creation of pet battle
-    PetBattleType Type;
-    Player* Challenger;
-    Unit* Opponent;
+    PetBattleType Type = PET_BATTLE_TYPE_PVE;
+    bool TrainerBattle = false;                         // PvE only, the opponent is a trainer and not a wild battle pet
+    Player* Challenger = nullptr;
+    Unit* Opponent = nullptr;
 };
 
 typedef std::vector<PetBattleEffect> PetBattleEffectStore;
@@ -386,7 +402,8 @@ public:
 
     bool Cast(BattlePet* caster, uint32 abilityId, uint8 turn, int8 procType);
 
-    void SwapActivePet(BattlePet* battlePet, bool ignoreAlive = false);
+    void SwapActivePet(BattlePet* battlePet);
+    void ReplaceDeadPet(PetBattleTeam* team, BattlePet* battlePet);
     void UpdatePetState(BattlePet* source, BattlePet* target, uint32 abilityEffect, uint32 state, int32 value, PetBattleEffectFlags flags = PET_BATTLE_EFFECT_FLAG_NONE);
     void AddAura(BattlePet* source, BattlePet* target, uint32 ability, uint32 abilityEffect, int32 duration, PetBattleEffectFlags flags = PET_BATTLE_EFFECT_FLAG_NONE, uint8 maxAllowed = 0);
     void Kill(BattlePet* killer, BattlePet* victim, uint32 abilityEffect, PetBattleEffectFlags flags);
@@ -399,7 +416,9 @@ public:
     uint8 GetType() const { return m_type; }
     uint32 GetRound() const { return m_round; }
     PetBattleState GetState() const { return m_state; }
-    uint8 GetRoundResult() const { return m_roundResult; }
+    uint8 GetRoundResult() const { return HasDeadFrontPet() ? PET_BATTLE_ROUND_RESULT_CATCH_OR_KILL : PET_BATTLE_ROUND_RESULT_NORMAL; }
+    bool HasDeadFrontPet() const;
+    bool IsTrainerBattle() const { return Opponent()->IsTrainer(); }
     BattlePet* GetCagedPet() const { return m_cagedPet; }
 
     PetBattleTeam* GetTeam(uint64 guid) const;
@@ -413,6 +432,11 @@ public:
     void AddEffect(PetBattleEffect const& effect) { m_effects.push_back(effect); }
 
 private:
+    void ReplaceDeadPets();
+    void ContinueBattle();
+    void GiveVictoryCredit(Player* player);
+
+    void SendRoundResults();
     void SendFinalizeLocation(PetBattleRequest const& request);
     void SendInitialUpdate(Player* player);
     void SendFirstRound(Player* player);
@@ -423,13 +447,14 @@ private:
 private:
     uint32 m_battleId;                                  // global id of the pet battle
 
-    PetBattleTeam* m_teams[PET_BATTLE_MAX_TEAMS];       // teams participating in the battle
+    PetBattleTeam* m_teams[PET_BATTLE_MAX_TEAMS] = { }; // teams participating in the battle
 
     uint8 m_type;
     PetBattleState m_state = PetBattleState::Created;
     uint32 m_round = 0;
-    uint8 m_roundResult = 0;
     PetBattleEffectStore m_effects;                     // current round effects
+    std::vector<int8> m_deadPets;                       // global indexes of the pets that died in the current round
+    bool m_forfeited = false;
 
     BattlePet* m_cagedPet = nullptr;
     PetBattleTeam* m_winningTeam = nullptr;
@@ -456,6 +481,9 @@ public:
 
     void Update(uint32 diff);
 
+    void StartWildBattle(Player* player, PetBattleRequest& request);
+    void StartTrainerBattle(Player* player, Creature* trainer);
+
     void Create(PetBattleRequest const& request);
     void Remove(PetBattle* petBattle);
 
@@ -465,6 +493,10 @@ public:
     PetBattle* GetPlayerPetBattle(uint64 guid);
 
 private:
+    PetBattleRequestReason CheckPlayer(Player* player);
+    PetBattleRequestReason CheckLocationAndPets(Player* player, PetBattleRequest& request);
+    void PreparePlayer(Player* player, Creature* opponent, PetBattleRequest const& request);
+
     uint32 m_globalPetBattleId;
     PetBattleStore m_petBattles;                        // contains battle ids to pet battle instances
     PlayerPetBattleStore m_playerPetBattles;            // contains player GUIDs to battle ids

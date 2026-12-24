@@ -1154,8 +1154,10 @@ class TC_GAME_API WorldSession
         void HandlePetBattleInput(WorldPacket& recvData);
         void HandlePetBattleRequestWild(WorldPacket& recvData);
         void HandlePetBattleSetFrontPet(WorldPacket& recvData);
+        void HandlePetBattleFinalNotify(WorldPacket& recvData);
 
         void SendPetBattleRequestFailed(uint8 reason);
+        void SendPetBattleFinished();
 
         // Titles
         void HandleSetTitleOpcode(WorldPacket& recvData);

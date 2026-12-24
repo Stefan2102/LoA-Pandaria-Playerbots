@@ -1227,6 +1227,15 @@ bool SmartAIMgr::IsEventValid(SmartScriptHolder& e)
         case SMART_ACTION_SET_INGAME_PHASE_ID:
         case SMART_ACTION_SET_EVENT_FLAG_RESET:
             break;
+        case SMART_ACTION_START_PET_BATTLE:
+            // other events are processed in a map thread, pet battles can't be created there
+            if (e.GetEventType() != SMART_EVENT_GOSSIP_SELECT)
+            {
+                TC_LOG_ERROR("sql.sql", "SmartAIMgr: Entry %d SourceType %u Event %u Action %u can only be used with event type %u, skipped.",
+                    e.entryOrGuid, e.GetScriptType(), e.event_id, e.GetActionType(), uint32(SMART_EVENT_GOSSIP_SELECT));
+                return false;
+            }
+            break;
         default:
             TC_LOG_ERROR("sql.sql", "SmartAIMgr: Not handled action_type(%u), event_type(%u), Entry %d SourceType %u Event %u, skipped.", e.GetActionType(), e.GetEventType(), e.entryOrGuid, e.GetScriptType(), e.event_id);
             return false;

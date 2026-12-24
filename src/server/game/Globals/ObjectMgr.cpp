@@ -38,6 +38,7 @@
 #include "ObjectGuid.h"
 #include "ObjectMgr.h"
 #include "Pet.h"
+#include "PetBattle.h"
 #include "PoolMgr.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
@@ -10680,6 +10681,86 @@ void ObjectMgr::LoadBattlePetItemToSpeciesData()
     } while (result->NextRow());
 
     TC_LOG_INFO("server.loading", ">> Loaded %u Battle Pet quality definitions in %u ms.", count, GetMSTimeDiffToNow(oldMSTime));
+}
+
+void ObjectMgr::LoadPetBattleTrainerTeams()
+{
+    uint32 oldMSTime = getMSTime();
+
+    _petBattleTrainerTeamStore.clear();
+
+    QueryResult result = WorldDatabase.Query("SELECT NpcID, Species, Level, Quality, Breed FROM `battlepet_npc_team_member` ORDER BY NpcID, Species");
+    if (!result)
+    {
+        TC_LOG_ERROR("server.loading", ">> Loaded 0 pet battle trainer teams. DB table `battlepet_npc_team_member` is empty.");
+        return;
+    }
+
+    uint32 count = 0;
+    do
+    {
+        Field* fields = result->Fetch();
+
+        uint32 npcEntry = fields[0].GetUInt32();
+        uint32 species  = fields[1].GetUInt32();
+
+        PetBattleTrainerPet pet;
+        pet.Species = species;
+        pet.Level   = fields[2].GetUInt8();
+        pet.Quality = fields[3].GetUInt8();
+        pet.Breed   = fields[4].GetUInt8();
+
+        if (!GetCreatureTemplate(npcEntry))
+        {
+            TC_LOG_ERROR("sql.sql", "Creature entry %u defined in `battlepet_npc_team_member` does not exist, skipped.", npcEntry);
+            continue;
+        }
+
+        auto speciesEntry = sBattlePetSpeciesStore.LookupEntry(species);
+        if (!speciesEntry)
+        {
+            TC_LOG_ERROR("sql.sql", "Battle Pet species %u of trainer %u defined in `battlepet_npc_team_member` does not exist, skipped.", species, npcEntry);
+            continue;
+        }
+
+        auto petTemplate = GetCreatureTemplate(speciesEntry->NpcId);
+        if (!petTemplate || !petTemplate->GetModelByIdx(0))
+        {
+            TC_LOG_ERROR("sql.sql", "Battle Pet species %u of trainer %u defined in `battlepet_npc_team_member` has no creature with a model, skipped.", species, npcEntry);
+            continue;
+        }
+
+        if (!pet.Level || pet.Level > BATTLE_PET_MAX_LEVEL)
+        {
+            TC_LOG_ERROR("sql.sql", "Battle Pet species %u of trainer %u defined in `battlepet_npc_team_member` has invalid level %u, skipped.", species, npcEntry, pet.Level);
+            continue;
+        }
+
+        if (pet.Quality > ITEM_QUALITY_LEGENDARY)
+        {
+            TC_LOG_ERROR("sql.sql", "Battle Pet species %u of trainer %u defined in `battlepet_npc_team_member` has invalid quality %u, skipped.", species, npcEntry, pet.Quality);
+            continue;
+        }
+
+        if (sBattlePetBreedSet.find(pet.Breed) == sBattlePetBreedSet.end())
+        {
+            TC_LOG_ERROR("sql.sql", "Battle Pet species %u of trainer %u defined in `battlepet_npc_team_member` has invalid breed %u, skipped.", species, npcEntry, pet.Breed);
+            continue;
+        }
+
+        auto& team = _petBattleTrainerTeamStore[npcEntry];
+        if (team.size() >= PET_BATTLE_MAX_TEAM_PETS)
+        {
+            TC_LOG_ERROR("sql.sql", "Trainer %u defined in `battlepet_npc_team_member` has more than %u pets, species %u skipped.", npcEntry, uint32(PET_BATTLE_MAX_TEAM_PETS), species);
+            continue;
+        }
+
+        team.push_back(pet);
+        count++;
+    }
+    while (result->NextRow());
+
+    TC_LOG_INFO("server.loading", ">> Loaded %u pets of %u pet battle trainers in %u ms.", count, uint32(_petBattleTrainerTeamStore.size()), GetMSTimeDiffToNow(oldMSTime));
 }
 
 uint8 ObjectMgr::BattlePetGetRandomBreed(uint32 speciesId) const

@@ -29,6 +29,7 @@
 #include "Language.h"
 #include "ObjectDefines.h"
 #include "ObjectMgr.h"
+#include "PetBattle.h"
 #include "ScriptedCreature.h"
 #include "ScriptedGossip.h"
 #include "SmartAI.h"
@@ -2459,6 +2460,27 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             for (ObjectList::const_iterator itr = targets->begin(); itr != targets->end(); ++itr)
                 if (IsUnit(*itr))
                     (*itr)->ToUnit()->AttackStop();
+
+            delete targets;
+            break;
+        }
+        case SMART_ACTION_START_PET_BATTLE:
+        {
+            if (!me)
+                break;
+
+            ObjectList* targets = GetTargets(e, unit);
+            if (!targets)
+                break;
+
+            for (ObjectList::const_iterator itr = targets->begin(); itr != targets->end(); ++itr)
+            {
+                if (!IsPlayer(*itr))
+                    continue;
+
+                (*itr)->ToPlayer()->PlayerTalkClass->SendCloseGossip();
+                sPetBattleSystem->StartTrainerBattle((*itr)->ToPlayer(), me);
+            }
 
             delete targets;
             break;

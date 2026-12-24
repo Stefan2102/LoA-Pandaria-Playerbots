@@ -569,6 +569,16 @@ void WorldSession::HandlePetBattleInput(WorldPacket& recvData)
     {
         TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_INPUT - Player %u(%s) tried to make a pet battle move while not in battle!",
             GetPlayer()->GetGUID().GetCounter(), GetPlayer()->GetName().c_str());
+
+        // the client still shows a battle, let it leave
+        SendPetBattleFinished();
+        return;
+    }
+
+    // giving up is possible at any time
+    if (hasMoveType && moveType == PET_BATTLE_MOVE_TYPE_REQUEST_LEAVE)
+    {
+        sPetBattleSystem->ForfietBattle(GetPlayer()->GetGUID());
         return;
     }
 
@@ -634,11 +644,9 @@ void WorldSession::HandlePetBattleInput(WorldPacket& recvData)
         return;
     }
 
-    if (moveType == PET_BATTLE_MOVE_TYPE_REQUEST_LEAVE)
-    {
-        sPetBattleSystem->ForfietBattle(petBattle, team);
+    // the result is already shown at this point, there is no move to make
+    if (moveType == PET_BATTLE_MOVE_TYPE_LEAVE_PETBATTLE)
         return;
-    }
 
     team->SetPendingMove(moveType, abilityId, battlePet);
 }
@@ -692,125 +700,7 @@ void WorldSession::HandlePetBattleRequestWild(WorldPacket& recvData)
     if (hasLocationResult)
         recvData >> petBattleRequest.LocationResult;
 
-    // check if player is dead
-    if (!GetPlayer()->IsAlive())
-    {
-        TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_REQUEST_WILD - Player %u(%s) tried to initiate a wild pet battle while dead!",
-            GetPlayer()->GetGUID().GetCounter(), GetPlayer()->GetName().c_str());
-
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_DEAD);
-        return;
-    }
-
-    // check if player is in combat
-    if (GetPlayer()->IsInCombat())
-    {
-        TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_REQUEST_WILD - Player %u(%s) tried to initiate a wild pet battle while in combat!",
-            GetPlayer()->GetGUID().GetCounter(), GetPlayer()->GetName().c_str());
-
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_ALREADY_IN_COMBAT);
-        return;
-    }
-
-    // check if player isn't already in a battle
-    if (sPetBattleSystem->GetPlayerPetBattle(GetPlayer()->GetGUID()))
-    {
-        TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_REQUEST_WILD - Player %u(%s) tried to initiate a new wild pet battle while still in an old pet battle!",
-            GetPlayer()->GetGUID().GetCounter(), GetPlayer()->GetName().c_str());
-
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_ALREADY_IN_PETBATTLE);
-        return;
-    }
-
-    Creature* wildBattlePet = ObjectAccessor::GetCreatureOrPetOrVehicle(*GetPlayer(), petBattleRequest.OpponentGuid);
-    if (!wildBattlePet)
-    {
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_INVALID_TARGET);
-        return;
-    }
-
-    // player must be able to interact with the creature
-    if (!wildBattlePet->IsWithinDistInMap(GetPlayer(), PETBATTLE_INTERACTION_DIST))
-    {
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_TOO_FAR);
-        return;
-    }
-
-    if (!GetPlayer()->GetNPCIfCanInteractWith(petBattleRequest.OpponentGuid, UNIT_NPC_FLAG_WILDPET_CAPTURABLE))
-    {
-        TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_REQUEST_WILD - Player %u(%s) tried to initiate a wild pet battle but can't interact with opponent %u!",
-            GetPlayer()->GetGUID().GetCounter(), GetPlayer()->GetName().c_str(), wildBattlePet->GetGUID().GetCounter());
-
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_NOT_VALID_TARGET);
-        return;
-    }
-
-    // check if creature is a wild battle pet
-    if (!sBattlePetSpawnMgr->GetWildBattlePet(wildBattlePet))
-    {
-        TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_REQUEST_WILD - Player %u(%s) tried to initiate a wild pet battle but creature %u isn't a wild battle pet!",
-            GetPlayer()->GetGUID().GetCounter(), GetPlayer()->GetName().c_str(), wildBattlePet->GetGUID().GetCounter());
-
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_INVALID_TARGET);
-        return;
-    }
-
-    auto &battlePetMgr = GetPlayer()->GetBattlePetMgr();
-
-    // player needs to have at least one battle pet loadout slot populated
-    if (!battlePetMgr.GetLoadoutSlot(0))
-    {
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_NEED_AT_LEAST_1_PET_IN_SLOT);
-        return;
-    }
-
-    // make sure all of the players loadout pets aren't dead
-    bool allDead = true;
-    for (uint8 i = 0; i < BATTLE_PET_MAX_LOADOUT_SLOTS; i++)
-        if (auto battlePet = battlePetMgr.GetBattlePet(battlePetMgr.GetLoadoutSlot(i)))
-            if (battlePet->IsAlive())
-            {
-                allDead = false;
-                break;
-            }
-
-    if (allDead)
-    {
-        SendPetBattleRequestFailed(PET_BATTLE_REQUEST_PET_ALL_DEAD);
-        return;
-    }
-
-    // make sure there is enough room for the pet battle
-    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
-    {
-        G3D::Vector3& pos = petBattleRequest.TeamPositions[i];
-        G3D::Vector3& origin = petBattleRequest.BattleOrigin;
-        if (_player->GetMap()->getObjectHitPos(_player->GetPhaseMask(), origin.x, origin.y, origin.z, pos.x, pos.y, pos.z, pos.x, pos.y, pos.z, 0.0f))
-        {
-            SendPetBattleRequestFailed(PET_BATTLE_REQUEST_GROUND_NOT_ENOUGHT_SMOOTH);
-            return;
-        }
-    }
-
-    // setup player
-    _player->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_NPC);
-    _player->SetTarget(wildBattlePet->GetGUID());
-    _player->SetFacingTo(_player->GetAngle(petBattleRequest.TeamPositions[PET_BATTLE_TEAM_OPPONENT].x, petBattleRequest.TeamPositions[PET_BATTLE_TEAM_OPPONENT].y));
-    _player->SetRooted(true);
-
-    // setup wild battle pet
-    wildBattlePet->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
-    wildBattlePet->SetTarget(GetPlayer()->GetGUID());
-    wildBattlePet->SetControlled(true, UNIT_STATE_ROOT);
-
-    sBattlePetSpawnMgr->EnteredBattle(wildBattlePet);
-
-    petBattleRequest.Type = PET_BATTLE_TYPE_PVE;
-    petBattleRequest.Challenger = GetPlayer();
-    petBattleRequest.Opponent = wildBattlePet;
-
-    // create and start pet battle
-    sPetBattleSystem->Create(petBattleRequest);
+    sPetBattleSystem->StartWildBattle(GetPlayer(), petBattleRequest);
 }
 
 void WorldSession::HandlePetBattleSetFrontPet(WorldPacket& recvData)
@@ -838,29 +728,37 @@ void WorldSession::HandlePetBattleSetFrontPet(WorldPacket& recvData)
         return;
     }
 
-    if (battle->GetState() == PetBattleState::WaitingForFrontPets)
-    {
-        if (team->GetActivePet() == pet)
-        {
-            // To produce data for the first round
-            team->SetActivePet(pet);
-            return;
-        }
-    }
-
-    if (team->GetActivePet()->IsAlive())
-    {
-        TC_LOG_ERROR("network", "CMSG_PET_BATTLE_SET_FRONT_PET Player %u want to swap dead pet but it is alive", GetPlayer()->GetGUID().GetCounter());
-        return;
-    }
-
     if (!pet->IsAlive())
     {
-        TC_LOG_ERROR("network", "CMSG_PET_BATTLE_SET_FRONT_PET Player %u want to swap dead pet but a replacement is dead too", GetPlayer()->GetGUID().GetCounter());
+        TC_LOG_ERROR("network", "CMSG_PET_BATTLE_SET_FRONT_PET Player %u wants to send in dead pet %u", GetPlayer()->GetGUID().GetCounter(), petNum);
         return;
     }
 
-    team->SetPendingMove(PET_BATTLE_MOVE_TYPE_SWAP_DEAD_PET, 0, pet);
+    switch (battle->GetState())
+    {
+        case PetBattleState::WaitingForFrontPets:
+            if (!team->IsReady())
+                team->SelectFrontPet(pet);
+            break;
+        case PetBattleState::WaitingForReplacements:
+            battle->ReplaceDeadPet(team, pet);
+            break;
+        default:
+            TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_SET_FRONT_PET Player %u can't choose a front pet now", GetPlayer()->GetGUID().GetCounter());
+            break;
+    }
+}
+
+// The client has shown the result of the battle and wants to leave it. The battle itself is already gone at this point.
+void WorldSession::HandlePetBattleFinalNotify(WorldPacket& /*recvData*/)
+{
+    SendPetBattleFinished();
+}
+
+void WorldSession::SendPetBattleFinished()
+{
+    WorldPacket data(SMSG_PET_BATTLE_FINISHED, 0);
+    SendPacket(&data);
 }
 
 void WorldSession::SendPetBattleRequestFailed(uint8 reason)
