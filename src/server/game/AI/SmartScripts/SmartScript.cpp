@@ -2449,6 +2449,20 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             delete targets;
             break;
         }
+        case SMART_ACTION_ATTACK_STOP:
+        {
+            ObjectList* targets = GetTargets(e, unit);
+            if (!targets)
+                break;
+
+            // Unlike SMART_ACTION_COMBAT_STOP this keeps the target in combat: threat and combat state stay untouched
+            for (ObjectList::const_iterator itr = targets->begin(); itr != targets->end(); ++itr)
+                if (IsUnit(*itr))
+                    (*itr)->ToUnit()->AttackStop();
+
+            delete targets;
+            break;
+        }
         case SMART_ACTION_OVERRIDE_INHABIT_TYPE:
         {
             ObjectList* targets = GetTargets(e, unit);

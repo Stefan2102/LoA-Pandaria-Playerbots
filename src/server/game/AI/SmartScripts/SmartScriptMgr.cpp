@@ -1221,6 +1221,7 @@ bool SmartAIMgr::IsEventValid(SmartScriptHolder& e)
         case SMART_ACTION_PLAY_SCENE_ID:
         case SMART_ACTION_PLAY_SCENE_PACKAGE:
         case SMART_ACTION_COMBAT_STOP:
+        case SMART_ACTION_ATTACK_STOP:
         case SMART_ACTION_STOP_FOLLOW:
         case SMART_ACTION_SPELL_VISUAL_KIT:
         case SMART_ACTION_SET_INGAME_PHASE_ID:

@@ -575,6 +575,7 @@ enum SMART_ACTION
     SMART_ACTION_SPELL_VISUAL_KIT                   = 206,
     SMART_ACTION_CAST_RANDOM_SPELL                  = 207,
     SMART_ACTION_SET_INGAME_PHASE_ID                = 208,    // phaseid, apply
+    SMART_ACTION_ATTACK_STOP                        = 209,    // stops melee attacks, the creature stays in combat
     SMART_ACTION_SET_EVENT_FLAG_RESET               = 211,    // 0/1 (AC SmartScriptMgr.h:697, same id)
     SMART_ACTION_END_project                        = 212
 };
