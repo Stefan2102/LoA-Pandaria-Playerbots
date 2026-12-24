@@ -171,6 +171,7 @@ void BattlePet::SetBattleInfo(PetBattle* petBattle, PetBattleTeamIndex teamIndex
     m_teamIndex = teamIndex;
     m_globalIndex = globalPetId;
     m_oldLevel = m_level;
+    m_oldXp = m_xp;
 
     for (auto&& ability : Abilities)
     {
@@ -248,28 +249,25 @@ void BattlePet::SetNickname(std::string nickname)
     m_dbState = BATTLE_PET_DB_STATE_SAVE;
 }
 
-void BattlePet::SetXP(uint16 xpGain)
+// one battle can be enough for several levels
+void BattlePet::GiveXP(uint32 xp)
 {
-    if (!xpGain)
+    if (!xp || m_level >= BATTLE_PET_MAX_LEVEL)
         return;
 
-    if (m_level == BATTLE_PET_MAX_LEVEL)
-        return;
-
-    uint16 baseValue = sGtBattlePetXpStore.LookupEntry(100 + (m_level - 1))->Value;
-    uint16 multiplier = sGtBattlePetXpStore.LookupEntry(m_level - 1)->Value;
-
-    uint16 maxXpForLevel = baseValue * multiplier;
-
-    // battle pet has leveled
-    if (m_xp + xpGain >= maxXpForLevel)
+    auto xpForNextLevel = [this]() -> uint32
     {
-        m_xp = (m_xp + xpGain) - maxXpForLevel;
+        return sGtBattlePetXpStore.LookupEntry(100 + (m_level - 1))->Value * sGtBattlePetXpStore.LookupEntry(m_level - 1)->Value;
+    };
+
+    xp += m_xp;
+    while (m_level < BATTLE_PET_MAX_LEVEL && xp >= xpForNextLevel())
+    {
+        xp -= xpForNextLevel();
         SetLevel(m_level + 1);
     }
-    else
-        m_xp += xpGain;
 
+    m_xp = m_level < BATTLE_PET_MAX_LEVEL ? xp : 0;
     m_dbState = BATTLE_PET_DB_STATE_SAVE;
 }
 
@@ -279,7 +277,7 @@ void BattlePet::SetLevel(uint8 level)
     if (!level || level > BATTLE_PET_MAX_LEVEL || level == m_level)
         return;
 
-    if (m_level == BATTLE_PET_MAX_LEVEL || level < m_level)
+    if (level == BATTLE_PET_MAX_LEVEL || level < m_level)
         m_xp = 0;
 
     m_level = level;

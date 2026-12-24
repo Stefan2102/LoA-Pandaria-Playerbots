@@ -718,6 +718,9 @@ void WorldSession::LogoutPlayer(bool save)
         if (Guild* guild = sGuildMgr->GetGuildById(_player->GetGuildId()))
             guild->HandleMemberLogout(this);
 
+        // forfeit any pet battle in progress, the health of the pets must be saved after it
+        sPetBattleSystem->ForfietBattle(_player->GetGUID());
+
         ///- Remove pet
         _player->RemovePet(PET_REMOVE_DISMISS, PET_REMOVE_FLAG_RETURN_REAGENT);
 
@@ -759,9 +762,6 @@ void WorldSession::LogoutPlayer(bool save)
         //! Broadcast a logout message to the player's friends
         sSocialMgr->SendFriendStatus(_player, FRIEND_OFFLINE, _player->GetGUID(), true);
         sSocialMgr->RemovePlayerSocial(_player->GetGUID());
-
-        // forfiet any pet battles in progress
-        sPetBattleSystem->ForfietBattle(_player->GetGUID());
 
         //! Call script hook before deletion
         sScriptMgr->OnPlayerLogout(_player);

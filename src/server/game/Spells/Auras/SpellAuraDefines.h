@@ -477,7 +477,7 @@ enum AuraType
     SPELL_AURA_MOD_GLOBAL_COOLDOWN_BY_HASTE                 = 417,
     SPELL_AURA_MOD_MAX_POWER                                = 418,
     SPELL_AURA_MOD_INCREASE_ENERGY_PERCENT_2                = 419,
-    SPELL_AURA_MOD_PET_XP_PCT                               = 420, // NYI
+    SPELL_AURA_MOD_PET_XP_PCT                               = 420,
     SPELL_AURA_MOD_ABSORPTION_PCT                           = 421,
     SPELL_AURA_422                                          = 422,
     SPELL_AURA_423                                          = 423,

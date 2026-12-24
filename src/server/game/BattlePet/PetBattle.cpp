@@ -524,52 +524,23 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
 
     for (auto team : m_teams)
     {
-        for (auto battlePet : team->BattlePets)
-            battlePet->LeaveBattle();
+        // this also makes the pets forget everything about the battle
+        if (team == m_winningTeam && team->GetOwner())
+            AwardPets(team);
+        else
+            for (auto&& battlePet : team->BattlePets)
+                battlePet->LeaveBattle();
 
         if (auto player = team->GetOwner())
         {
             for (auto&& battlePet : team->BattlePets)
             {
-                // make sure battle wasn't forcefully ended
-                if (m_winningTeam)
-                {
-                    // remove 10% health on forfeit
-                    if (team != m_winningTeam && forfeit)
-                    {
-                        uint16 reduction = CalculatePct(battlePet->GetCurrentHealth(), 10);
-                        battlePet->SetCurrentHealth(battlePet->GetCurrentHealth() - reduction);
-                    }
+                // giving up costs 10% of the remaining health, but not against other players
+                if (m_winningTeam && team != m_winningTeam && forfeit && GetType() == PET_BATTLE_TYPE_PVE)
+                    battlePet->SetCurrentHealth(battlePet->GetCurrentHealth() - CalculatePct(battlePet->GetCurrentHealth(), 10));
 
-                    // award XP to battle pets that actively participated in the battle
-                    if (team->SeenAction.find(battlePet) != team->SeenAction.end()
-                        && GetType() == PET_BATTLE_TYPE_PVE
-                        && m_winningTeam == team
-                        && battlePet->GetLevel() != BATTLE_PET_MAX_LEVEL
-                        && battlePet->IsAlive())
-                    {
-                        // XP gain formular from: http://www.wowwiki.com/Pet_Battle_System#Calculating_experience
-                        uint16 xp = 0;
-                        for (auto&& opponentBattlePet : m_teams[!team->GetTeamIndex()]->BattlePets)
-                        {
-                            int levelDifference = opponentBattlePet->GetLevel() - battlePet->GetLevel();
-
-                            // level difference roof capped at +2
-                            if (levelDifference > 2)
-                                levelDifference = 2;
-                            // level difference floor capped at -4
-                            else if (levelDifference < -4)
-                                levelDifference = -4;
-
-                            xp += ((opponentBattlePet->GetLevel() + 9) * (levelDifference + 5)) / team->SeenAction.size();
-                        }
-
-                        battlePet->SetXP(xp);
-                    }
-
-                    // update battle pet clientside
-                    player->GetBattlePetMgr().SendBattlePetUpdate(battlePet, false);
-                }
+                // update battle pet clientside
+                player->GetBattlePetMgr().SendBattlePetUpdate(battlePet, false);
             }
 
             if (m_winningTeam == team && GetType() == PET_BATTLE_TYPE_PVE)
@@ -592,6 +563,10 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
             player->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_NPC);
             player->SetControlled(false, UNIT_STATE_ROOT);
 
+            // the companion was sent away for the battle
+            if (player->IsInWorld() && !player->GetSession()->PlayerLogout())
+                player->GetBattlePetMgr().ResummonLastBattlePet();
+
             // alert client of pet battle end
             if (!m_winningTeam)
                 // instant battle end
@@ -606,6 +581,45 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
     }
 
     m_state = PetBattleState::Finished;
+}
+
+// the pets of a player who won the battle get back a part of their health and gain experience
+void PetBattle::AwardPets(PetBattleTeam* team)
+{
+    // enemies that never had to fight don't give experience, the third one only gives half of it
+    static float const slotModifiers[PET_BATTLE_MAX_TEAM_PETS] = { 1.0f, 1.0f, 0.5f };
+
+    auto opponent = m_teams[!team->GetTeamIndex()];
+    for (auto&& battlePet : team->BattlePets)
+    {
+        bool isAlive = battlePet->IsAlive();
+        int32 startHealth = battlePet->States[BATTLE_PET_STATE_START_HEALTH];
+
+        battlePet->LeaveBattle();
+
+        // pets that died come back with the same half of the health they lost
+        int32 lostHealth = startHealth - battlePet->GetCurrentHealth();
+        if (lostHealth > 0)
+            battlePet->SetCurrentHealth(battlePet->GetCurrentHealth() + lostHealth / 2);
+
+        if (GetType() == PET_BATTLE_TYPE_PVP_DUEL || !isAlive || !team->SeenAction.count(battlePet))
+            continue;
+
+        uint32 xp = 0;
+        for (size_t i = 0; i < opponent->BattlePets.size(); ++i)
+        {
+            if (!opponent->SeenAction.count(opponent->BattlePets[i]))
+                continue;
+
+            int32 level = opponent->BattlePets[i]->GetLevel();
+            int32 levelDifference = level - battlePet->GetLevel();
+            if (levelDifference >= -4)
+                xp += (levelDifference + 5) * (level + 9) * slotModifiers[i] / team->SeenAction.size();
+        }
+
+        AddPct(xp, team->GetOwner()->GetTotalAuraModifier(SPELL_AURA_MOD_PET_XP_PCT));
+        battlePet->GiveXP(xp);
+    }
 }
 
 // the player keeps the caught pet after winning the battle
@@ -1953,7 +1967,7 @@ void PetBattle::SendFinalRound(Player* player)
             data.WriteBit(0); // !has xp
             data.WriteBit(caged && GetWinningTeam() != team);                    // Captured
             data.WriteBit(0); // !has old level
-            data.WriteBit(team->SeenAction.find(pet) != team->SeenAction.end());      // AwardedXP
+            data.WriteBit(pet->HasGainedXP());                                         // AwardedXP
         }
     }
 

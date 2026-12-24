@@ -206,7 +206,7 @@ public:
     void SetCurrentHealth(uint32 health);
     void SetNickname(std::string nickname);
     void SetTimestamp(uint32 timestamp) { m_timestamp = timestamp; }
-    void SetXP(uint16 xpGain);
+    void GiveXP(uint32 xp);
     void SetLevel(uint8 level);
 
     uint8 GetDbState() const { return m_dbState; }
@@ -226,7 +226,8 @@ public:
 
     int8 GetGlobalIndex() { return m_globalIndex; }
     PetBattleTeamIndex GetTeamIndex() { return m_teamIndex; }
-    uint16 GetOldLevel() { return m_oldLevel; }
+    uint16 GetOldLevel() const { return m_oldLevel; }
+    bool HasGainedXP() const { return m_level != m_oldLevel || m_xp != m_oldXp; }
 
     void CalculateStats(bool currentHealth = false);
     bool IsMainStatState(uint32 state) { return state == BATTLE_PET_STATE_STAT_POWER || state == BATTLE_PET_STATE_STAT_STAMINA || state == BATTLE_PET_STATE_STAT_SPEED; }
@@ -265,7 +266,8 @@ private:
 
     uint32 m_npc = 0;
     uint32 m_displayId = 0;
-    uint16 m_oldLevel = 0;
+    uint16 m_oldLevel = 0;                                          // before the battle
+    uint16 m_oldXp = 0;
 
     std::array<int32, BATTLE_PET_MAX_MAIN_STATES> m_mainStates;     // used to calculate stats on levelup
 };

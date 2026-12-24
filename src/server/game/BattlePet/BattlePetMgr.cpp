@@ -321,17 +321,23 @@ void BattlePetMgr::ResummonLastBattlePet()
         return;
     }
 
+    // it may have died in a pet battle
+    if (!battlePet->GetCurrentHealth())
+        return;
+
+    // the summoned creature gets its level and name from this pet
+    m_summonedBattlePetId = battlePetId;
+
     uint32 spell = db2::GetBattlePetSummonSpell(battlePet->GetSpecies());
     m_owner->CastSpell(m_owner, spell, true);
 
     TempSummon* summon = GetCurrentSummon();
     if (!summon)
     {
+        m_summonedBattlePetId.Clear();
         TC_LOG_ERROR("shitlog", "BattlePetMgr::ResummonLastBattlePet !summon, player: %s (%u), battle pet: " UI64FMTD ", spell: %u",
             m_owner->GetName().c_str(), m_owner->GetGUID().GetCounter(), battlePetId.GetRawValue(), spell);
     }
-
-    m_summonedBattlePetId = battlePetId;
 }
 
 uint8 BattlePetMgr::GetLoadoutSlotForBattlePet(uint64 id)

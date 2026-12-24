@@ -476,6 +476,7 @@ private:
     void AdvanceTurn(int8 source);
     void SendMaxHealth(int8 source, int8 pet, uint32 abilityEffect, uint16 sourceAura);
     void ContinueBattle();
+    void AwardPets(PetBattleTeam* team);
     void SaveCagedPet(Player* player);
     void GiveVictoryCredit(Player* player);
 
