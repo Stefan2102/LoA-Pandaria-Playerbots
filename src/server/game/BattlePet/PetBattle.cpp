@@ -47,7 +47,7 @@ void PetBattleTeam::AddPlayer(Player* player)
             continue;
 
         // bind pet battle information to battle pet
-        battlePet->SetBattleInfo(m_teamIndex, ConvertToGlobalIndex(localIndex++));
+        battlePet->SetBattleInfo(m_petBattle, m_teamIndex, ConvertToGlobalIndex(localIndex++));
         battlePet->InitialiseAbilities();
 
         BattlePets.push_back(battlePet);
@@ -114,7 +114,7 @@ void PetBattleTeam::AddComputerPet(BattlePetSpeciesEntry const* speciesEntry, ui
     m_computerPets.emplace_back(new BattlePet(0, speciesEntry->SpeciesId, speciesEntry->FamilyId, level, quality, breed));
 
     auto battlePet = m_computerPets.back().get();
-    battlePet->SetBattleInfo(m_teamIndex, ConvertToGlobalIndex(BattlePets.size()));
+    battlePet->SetBattleInfo(m_petBattle, m_teamIndex, ConvertToGlobalIndex(BattlePets.size()));
     battlePet->InitialiseAbilities(true);
 
     BattlePets.push_back(battlePet);
@@ -125,26 +125,18 @@ void PetBattleTeam::ActivePetPrepareCast(uint32 abilityId)
     if (!abilityId)
         return;
 
-    // find the longest duration effect for ability
-    uint8 duration = 0;
-    for (uint32 i = 0; i < sBattlePetAbilityTurnStore.GetNumRows(); i++)
-    {
-        auto abilityTurnEntry = sBattlePetAbilityTurnStore.LookupEntry(i);
-        if (!abilityTurnEntry || abilityTurnEntry->AbilityId != abilityId)
-            continue;
-
-        if (abilityTurnEntry->Duration >= duration)
-            duration = abilityTurnEntry->Duration;
-    }
+    auto abilityInfo = GetBattlePetAbilityInfo(abilityId);
+    if (!abilityInfo)
+        return;
 
     ActiveAbility.AbilityId = abilityId;
     ActiveAbility.TurnsPassed = 1;
-    ActiveAbility.TurnsTotal = duration;
+    ActiveAbility.TurnsTotal = abilityInfo->MaxDuration;
 }
 
 bool PetBattleTeam::CanActivePetCast(uint32 abilityId) const
 {
-    if (HasMultipleTurnAbility())
+    if (HasMultipleTurnAbility() || !CanAct())
         return false;
 
     if (!sBattlePetAbilityStore.LookupEntry(abilityId))
@@ -152,7 +144,7 @@ bool PetBattleTeam::CanActivePetCast(uint32 abilityId) const
 
     // make sure active pet has ability and it isn't on cooldown
     for (uint8 i = 0; i < BATTLE_PET_MAX_ABILITIES; i++)
-        if (m_activePet->Abilities[i] && m_activePet->Abilities[i]->AbilityId == abilityId && !m_activePet->Abilities[i]->OnCooldown)
+        if (m_activePet->Abilities[i] && m_activePet->Abilities[i]->AbilityId == abilityId && m_activePet->Abilities[i]->Cooldown <= 0)
             return true;
 
     return false;
@@ -208,11 +200,12 @@ bool PetBattleTeam::CanSwap(BattlePet* battlePet) const
         return false;
 
     // used for abilities such as Sticky Web (339)
-    if (m_activePet->States[BATTLE_PET_STATE_SWAP_OUT_LOCK])
+    int8 activePet = m_activePet->GetGlobalIndex();
+    if (m_petBattle->GetState(activePet, BATTLE_PET_STATE_SWAP_OUT_LOCK) || m_petBattle->GetState(activePet, BATTLE_PET_STATE_MECHANIC_WEBBED))
         return false;
 
     // used for abilities such as Banished (717)
-    if (battlePet && battlePet->States[BATTLE_PET_STATE_SWAP_IN_LOCK])
+    if (battlePet && m_petBattle->GetState(battlePet->GetGlobalIndex(), BATTLE_PET_STATE_SWAP_IN_LOCK))
         return false;
 
     return true;
@@ -226,16 +219,19 @@ bool PetBattleTeam::HasMultipleTurnAbility() const
     return false;
 }
 
+bool PetBattleTeam::CanAct() const
+{
+    int8 activePet = m_activePet->GetGlobalIndex();
+    return !m_petBattle->GetState(activePet, BATTLE_PET_STATE_TURN_LOCK) && !m_petBattle->GetState(activePet, BATTLE_PET_STATE_MECHANIC_STUNNED);
+}
+
 void PetBattleTeam::DoCasts(int8 procType)
 {
-    if (!m_activePet->IsAlive())
+    auto abilityInfo = GetBattlePetAbilityInfo(ActiveAbility.AbilityId);
+    if (!abilityInfo || !m_activePet->IsAlive() || !m_activePet->CanAct())
         return;
 
-    if (!m_activePet->CanAttack())
-        return;
-
-    bool noProc = procType == PET_BATTLE_ABILITY_PROC_ON_NONE;
-    m_petBattle->Cast(m_activePet, ActiveAbility.AbilityId, noProc ? ActiveAbility.TurnsPassed : 0, procType);
+    m_petBattle->UseAbility(this, abilityInfo, procType);
 }
 
 void PetBattleTeam::GetAvaliablePets(BattlePetStore &avaliablePets) const
@@ -251,6 +247,13 @@ void PetBattleTeam::GetAvaliablePets(BattlePetStore &avaliablePets) const
 
         avaliablePets.push_back(battlePet);
     }
+}
+
+// the pets that can take the place of the front pet
+void PetBattleTeam::GetBackPets(BattlePetStore& backPets) const
+{
+    GetAvaliablePets(backPets);
+    backPets.erase(std::remove(backPets.begin(), backPets.end(), m_activePet), backPets.end());
 }
 
 void PetBattleTeam::SetActivePet(BattlePet* battlePet)
@@ -301,14 +304,17 @@ uint8 PetBattleTeam::GetInputStatusFlags() const
                 return PET_BATTLE_TEAM_INPUT_FLAG_SELECT_NEW_PET;
         }
 
-        return PET_BATTLE_TEAM_INPUT_FLAG_LOCK_ABILITY_2 | PET_BATTLE_TEAM_INPUT_FLAG_LOCK_PET_SWAP;
+        uint8 lockFlags = PET_BATTLE_TEAM_INPUT_FLAG_LOCK_ABILITY_2 | PET_BATTLE_TEAM_INPUT_FLAG_LOCK_PET_SWAP;
+        if (m_activePet->IsAlive() && ActiveAbility.AbilityId && ActiveAbility.TurnsPassed <= ActiveAbility.TurnsTotal)
+            lockFlags |= PET_BATTLE_TEAM_INPUT_FLAG_LOCK_ABILITY_1;
+        return lockFlags;
     }
 
     uint8 flags = PET_BATTLE_TEAM_INPUT_FLAG_NONE;
 
     // TODO: more checks probably required
-    if (HasMultipleTurnAbility())
-        flags |= (PET_BATTLE_TEAM_INPUT_FLAG_LOCK_ABILITY_1 | PET_BATTLE_TEAM_INPUT_FLAG_LOCK_ABILITY_2);
+    if (HasMultipleTurnAbility() || !CanAct())
+        flags |= PET_BATTLE_TEAM_INPUT_FLAG_LOCK_ABILITY_2;
 
     if (!CanSwap())
         flags |= PET_BATTLE_TEAM_INPUT_FLAG_LOCK_PET_SWAP;
@@ -323,67 +329,16 @@ void PetBattleTeam::ResetActiveAbility()
     ActiveAbility.TurnsTotal = 0;
 }
 
-bool PetBattleTeam::HasAuras()
-{
-    for (auto&& battlePet : BattlePets)
-        if (!battlePet->Auras.empty())
-            return true;
-    return false;
-}
-
-void PetBattleTeam::ProcessAuras()
-{
-    // process any active auras
-    for (auto&& battlePet : BattlePets)
-    {
-        for (auto&& aura : battlePet->Auras)
-        {
-            if (!aura->HasExpired())
-                aura->Process();
-
-            // 543 - Prowl
-            if (aura->GetAbility() == 543
-                && aura->GetTurn() > 2
-                && m_activePet->States[BATTLE_PET_STATE_CONDITION_DID_DAMAGE_THIS_ROUND])
-                aura->Expire();
-
-            // remove next attack auras (Attack Reduction)
-            if (aura->GetDuration() == -1
-                && aura->GetTurn() > 2
-                && m_activePet->States[BATTLE_PET_STATE_CONDITION_DID_DAMAGE_THIS_ROUND])
-                aura->Expire();
-        }
-    }
-}
-
-typedef std::vector<BattlePetAura*> AuraRemovalStore;
-
-void PetBattleTeam::RemoveExpiredAuras()
-{
-    for (auto&& battlePet : BattlePets)
-    {
-        for (auto itr = battlePet->Auras.begin(); itr != battlePet->Auras.end();)
-        {
-            if ((*itr)->HasExpired())
-                battlePet->Auras.erase(itr++);
-            else
-                ++itr;
-        }
-    }
-}
-
 void PetBattleTeam::ReduceCooldowns()
 {
     for (auto&& battlePet : BattlePets)
         for (uint8 i = 0; i < BATTLE_PET_MAX_ABILITIES; i++)
-            if (battlePet->Abilities[i] && battlePet->Abilities[i]->Cooldown)
+            if (battlePet->Abilities[i] && battlePet->Abilities[i]->Cooldown >= 0)
                 battlePet->Abilities[i]->Cooldown--;
 }
 
 void PetBattleTeam::TurnFinished()
 {
-    RemoveExpiredAuras();
-
     // an ability that lasts multiple turns continues without a new move
     if (!HasMultipleTurnAbility())
         m_ready = false;
@@ -471,6 +426,26 @@ PetBattle::PetBattle(uint32 battleId, PetBattleRequest const& request)
     
     m_teams[PET_BATTLE_TEAM_OPPONENT] = opponentTeam;
 
+    // the pets start with the passive abilities of their families, the client already sees the changed stats in the first update
+    ResetTurns();
+    for (auto&& team : m_teams)
+        for (auto&& battlePet : team->BattlePets)
+            Cast(battlePet->GetGlobalIndex(), GetBattlePetAbilityInfo(BATTLE_PET_ABILITY_INITIALISE), 1, PET_BATTLE_ABILITY_PROC_ON_NONE);
+
+    // remember what the client knows, everything that changes later is sent
+    for (auto&& team : m_teams)
+    {
+        for (auto&& battlePet : team->BattlePets)
+        {
+            PetStats& stats = m_petStats[battlePet->GetGlobalIndex()];
+            stats.Speed = battlePet->GetSpeed();
+            stats.MaxHealth = battlePet->GetMaxHealth();
+        }
+    }
+
+    m_effects.clear();
+    ResetTurns();
+
     SendFinalizeLocation(request);
 }
 
@@ -546,19 +521,14 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
     if (lostTeam)
         m_winningTeam = m_teams[!lostTeam->GetTeamIndex()];
 
+    m_auras.clear();
+    for (auto&& fieldStates : m_fieldStates)
+        fieldStates.fill(0);
+
     for (auto team : m_teams)
     {
         for (auto battlePet : team->BattlePets)
-        {
-            // remove auras
-            for (auto&& aura : battlePet->Auras)
-                aura->OnExpire();
-
-            battlePet->Auras.clear();
-
-            // remove any remaining mechanic states not cleaned up on aura removal
-            battlePet->ResetMechanicStates();
-        }
+            battlePet->LeaveBattle();
 
         if (auto player = team->GetOwner())
         {
@@ -683,11 +653,19 @@ void PetBattle::GiveVictoryCredit(Player* player)
 void PetBattle::HandleRound()
 {
     m_round++;
+    ResetTurns();
 
     for (auto&& team : m_teams)
     {
-        team->ReduceCooldowns();
+        for (auto&& battlePet : team->BattlePets)
+        {
+            battlePet->States[BATTLE_PET_STATE_CONDITION_WAS_DAMAGED_THIS_ROUND] = 0;
+            battlePet->States[BATTLE_PET_STATE_CONDITION_DID_DAMAGE_THIS_ROUND] = 0;
+        }
+    }
 
+    for (auto&& team : m_teams)
+    {
         // forget the ability of the previous round, otherwise it would be cast again if the team doesn't use one now
         if (!team->HasMultipleTurnAbility())
             team->ResetActiveAbility();
@@ -722,84 +700,51 @@ void PetBattle::HandleRound()
         }
     }
 
-    uint32 oldStates[PET_BATTLE_MAX_TEAMS][BATTLE_PET_MAX_STATES] = { };
-
-    // reset state conditions
     for (auto&& team : m_teams)
-    {
-        for (auto&& battlePet : team->BattlePets)
-        {
-            battlePet->States[BATTLE_PET_STATE_CONDITION_WAS_DAMAGED_THIS_ROUND] = 0;
-            battlePet->States[BATTLE_PET_STATE_CONDITION_DID_DAMAGE_THIS_ROUND] = 0;
-        }
+        team->ReduceCooldowns();
 
-        // store main stat states before they are modified during the round
-        oldStates[team->GetTeamIndex()][BATTLE_PET_STATE_STAT_SPEED] = team->GetActivePet()->GetSpeed();
-        oldStates[team->GetTeamIndex()][BATTLE_PET_STATE_STAT_POWER] = team->GetActivePet()->GetPower();
-    }
+    UpdateFirstTeam();
+    auto firstTeam = [this]() { return m_teams[m_firstTeam]; };
+    auto secondTeam = [this]() { return m_teams[!m_firstTeam]; };
 
-    auto firstTeam = GetTeam(GetFirstAttackingTeam());
-    auto secondTeam = firstTeam == Challenger() ? Opponent() : Challenger();
-
-    firstTeam->SetTurn(1);
-    secondTeam->SetTurn(2);
-
-    // cast abilities that have round start proc type (example: Deflection(490))
-    firstTeam->DoCasts(PET_BATTLE_ABILITY_PROC_ON_ROUND_START);
-    secondTeam->DoCasts(PET_BATTLE_ABILITY_PROC_ON_ROUND_START);
+    // cast abilities that have round start proc type (example: Deflection(490)), these can change who is first
+    PetBattleTeam* startTeams[PET_BATTLE_MAX_TEAMS] = { firstTeam(), secondTeam() };
+    for (auto&& team : startTeams)
+        team->DoCasts(PET_BATTLE_ABILITY_PROC_ON_ROUND_START);
 
     // cast non proc abilities
-    firstTeam->DoCasts();
-    secondTeam->DoCasts();
+    PetBattleTeam* castTeams[PET_BATTLE_MAX_TEAMS] = { firstTeam(), secondTeam() };
+    for (auto&& team : castTeams)
+        team->DoCasts();
 
     // -------------------------------------------------------------------------------
 
+    // process active auras
+    PetBattleEffect beginEffect{ PET_BATTLE_EFFECT_AURA_PROCESSING_BEGIN };
+    beginEffect.SetNoTarget();
+    m_effects.push_back(beginEffect);
+
+    PetBattleTeamIndex auraTeam = m_firstTeam;
+    ProcessAuras(auraTeam);
+    ProcessAuras(auraTeam == PET_BATTLE_TEAM_CHALLANGER ? PET_BATTLE_TEAM_OPPONENT : PET_BATTLE_TEAM_CHALLANGER);
+
+    PetBattleEffect endEffect{ PET_BATTLE_EFFECT_AURA_PROCESSING_END };
+    endEffect.SetNoTarget();
+    m_effects.push_back(endEffect);
+
     // cast abilities that have round end proc type
-    firstTeam->DoCasts(PET_BATTLE_ABILITY_PROC_ON_ROUND_END);
-    secondTeam->DoCasts(PET_BATTLE_ABILITY_PROC_ON_ROUND_END);
+    PetBattleTeam* endTeams[PET_BATTLE_MAX_TEAMS] = { firstTeam(), secondTeam() };
+    for (auto&& team : endTeams)
+        team->DoCasts(PET_BATTLE_ABILITY_PROC_ON_ROUND_END);
 
-    bool hasAuras = firstTeam->HasAuras() || secondTeam->HasAuras();
-    if (hasAuras)
-    {
-        PetBattleEffect effect{ PET_BATTLE_EFFECT_AURA_PROCESSING_BEGIN };
-        effect.SetNoTarget();
-        m_effects.push_back(effect);
-    }
-
-    // process active battle pet auras
-    firstTeam->ProcessAuras();
-    secondTeam->ProcessAuras();
-
-    if (hasAuras)
-    {
-        PetBattleEffect effect{ PET_BATTLE_EFFECT_AURA_PROCESSING_END };
-        effect.SetNoTarget();
-        m_effects.push_back(effect);
-    }
+    CastRoundEndProcs();
 
     // send stat updates if they changed this round
     for (auto&& team : m_teams)
-    {
-        auto activePet = team->GetActivePet();
-        if (oldStates[team->GetTeamIndex()][BATTLE_PET_STATE_STAT_SPEED] != activePet->GetSpeed())
-        {
-            // alert client of speed update
-            PetBattleEffect speedEffect{ PET_BATTLE_EFFECT_SET_SPEED };
-            speedEffect.SetTurn(team->GetTurn() + 2, 1);
-            speedEffect.UpdateStat(activePet->GetGlobalIndex(), activePet->GetSpeed());
+        for (auto&& battlePet : team->BattlePets)
+            UpdateStats(battlePet->GetGlobalIndex());
 
-            m_effects.push_back(speedEffect);
-        }
-
-        if (oldStates[team->GetTeamIndex()][BATTLE_PET_STATE_STAT_POWER] != activePet->GetPower())
-        {
-            // alert client of power update
-            PetBattleEffect powerEffect{ PET_BATTLE_EFFECT_SET_POWER };
-            powerEffect.UpdateStat(activePet->GetGlobalIndex(), activePet->GetPower());
-
-            m_effects.push_back(powerEffect);
-        }
-    }
+    RemoveExpiredAuras();
 
     // must be incremented before sending round result
     for (auto&& team : m_teams)
@@ -808,7 +753,7 @@ void PetBattle::HandleRound()
     // send round result to players
     SendRoundResults();
 
-    // Remove auras and prepare for next turn
+    // prepare for next turn
     for (auto&& team : m_teams)
         team->TurnFinished();
 
@@ -825,24 +770,40 @@ void PetBattle::HandleRound()
 }
 
 // Sends in the next pet of every team that lost its front pet. This happens between two rounds, so it doesn't cost a turn.
-void PetBattle::ReplaceDeadPets()
+void PetBattle::ReplaceDeadPets(bool replaced)
 {
-    bool replaced = false;
-    for (auto&& team : m_teams)
+    bool swapped;
+    do
     {
-        if (team->GetActivePet()->IsAlive())
-            continue;
+        swapped = false;
+        for (auto&& team : m_teams)
+        {
+            // a trap on the ground can kill the new pet too
+            if (!team->HasLivingPet())
+            {
+                if (replaced)
+                    SendRoundResults();
+                EndBattle(team);
+                return;
+            }
 
-        BattlePetStore avaliablePets;
-        team->GetAvaliablePets(avaliablePets);
+            if (team->GetActivePet()->IsAlive())
+                continue;
 
-        // a player with more than one pet left has to choose
-        if (team->IsControlledByPlayer() && avaliablePets.size() > 1)
-            continue;
+            BattlePetStore avaliablePets;
+            team->GetAvaliablePets(avaliablePets);
 
-        SwapActivePet(Trinity::Containers::SelectRandomContainerElement(avaliablePets));
-        replaced = true;
+            // a player with more than one pet left has to choose
+            if (team->IsControlledByPlayer() && avaliablePets.size() > 1)
+                continue;
+
+            swapped |= SwapActivePet(Trinity::Containers::SelectRandomContainerElement(avaliablePets));
+            replaced |= swapped;
+        }
     }
+    while (swapped);
+
+    RemoveExpiredAuras();
 
     // the replacements made so far are sent together with the choice of the player
     if (HasDeadFrontPet())
@@ -868,9 +829,7 @@ void PetBattle::ReplaceDeadPet(PetBattleTeam* team, BattlePet* battlePet)
 
     SwapActivePet(battlePet);
     SendRoundResults();
-
-    if (!HasDeadFrontPet())
-        ContinueBattle();
+    ReplaceDeadPets();
 }
 
 void PetBattle::Update(uint32 diff)
@@ -910,86 +869,152 @@ void PetBattle::Update(uint32 diff)
     }
 }
 
-bool PetBattle::Cast(BattlePet* caster, uint32 abilityId, uint8 turn, int8 procType)
+// The front pet of a team uses its ability. A proc type only casts the turns of the ability with this trigger.
+void PetBattle::UseAbility(PetBattleTeam* team, BattlePetAbilityInfo const* ability, int8 procType)
 {
-    // make sure the ability exists
-    auto abilityEntry = sBattlePetAbilityStore.LookupEntry(abilityId);
-    if (!abilityEntry)
+    int8 caster = team->GetActivePet()->GetGlobalIndex();
+    if (procType != PET_BATTLE_ABILITY_PROC_ON_NONE)
+    {
+        Cast(caster, ability, 0, procType, true);
+        return;
+    }
+
+    // the slower pet doesn't get its turn after a death
+    if (!m_deadPets.empty())
+        return;
+
+    Cast(caster, ability, team->ActiveAbility.TurnsPassed, procType);
+    CastAuraProcs(PET_BATTLE_ABILITY_PROC_ON_ABILITY, caster, { caster });
+}
+
+// Triggered abilities can't trigger others and don't start a cooldown. The aura target is the holder of the aura the ability belongs to.
+bool PetBattle::Cast(int8 caster, BattlePetAbilityInfo const* ability, uint8 turn, int8 procType, bool triggered, uint16 sourceAura, int8 auraTarget)
+{
+    auto battlePet = GetPet(caster);
+    if (!battlePet || !ability)
         return false;
 
-    // prevent states being updated every tick for multiple turn abilities
-    if (!turn)
-    {
-        // update any states the ability modifies
-        for (uint32 i = 0; i != sBattlePetAbilityStateStore.GetNumRows(); i++)
-        {
-            auto abilityStateEntry = sBattlePetAbilityStateStore.LookupEntry(i);
-            if (!abilityStateEntry)
-                continue;
+    PetBattleCast cast;
+    cast.Ability = ability;
+    cast.Caster = caster;
+    cast.AuraTarget = auraTarget;
+    cast.SourceAura = sourceAura;
+    cast.Triggered = triggered || (ability->Entry->Flags & BATTLE_PET_ABILITY_FLAG_NO_PROCS);
 
-            if (abilityStateEntry->AbilityId != abilityId)
-                continue;
-
-            // update battle pet state
-            UpdatePetState(caster, caster, 0, abilityStateEntry->StateId, caster->States[abilityStateEntry->StateId] + abilityStateEntry->Value);
-        }
-    }
-
-    // handle ability effects
-    for (uint32 i = 0; i < sBattlePetAbilityTurnStore.GetNumRows(); i++)
-    {
-        auto abilityTurnEntry = sBattlePetAbilityTurnStore.LookupEntry(i);
-        if (!abilityTurnEntry)
-            continue;
-
-        if (abilityTurnEntry->AbilityId != abilityId)
-            continue;
-
-        // make sure multiple turn ability has done it's full duration
-        if (abilityTurnEntry->Duration > 1 && abilityTurnEntry->Duration != turn)
-            continue;
-
-        if (abilityTurnEntry->ProcType != procType)
-            continue;
-
-        for (uint32 j = 0; j < sBattlePetAbilityEffectStore.GetNumRows(); j++)
-        {
-            auto abilityEffectEntry = sBattlePetAbilityEffectStore.LookupEntry(j);
-            if (!abilityEffectEntry)
-                continue;
-
-            if (abilityEffectEntry->AbilityTurnId != abilityTurnEntry->Id)
-                continue;
-
-            // initialise ability effect
-            BattlePetAbilityEffect abilityEffect;
-            abilityEffect.SetAbilityInfo(abilityId, abilityEffectEntry, abilityEntry->FamilyId);
-            abilityEffect.SetCaster(caster);
-            abilityEffect.SetParentBattle(this);
-
-            abilityEffect.AddTargets();
-            abilityEffect.Execute();
-        }
-    }
+    // turns with a trigger have no duration
+    for (auto&& turnInfo : ability->Turns)
+        if (turnInfo.Entry->Duration == turn && (turn || turnInfo.Entry->ProcType == procType))
+            ExecuteTurn(cast, turnInfo);
 
     // update ability cooldown
-    for (uint8 i = 0; i < BATTLE_PET_MAX_ABILITIES; i++)
-    {
-        if (caster->Abilities[i] && caster->Abilities[i]->AbilityId == abilityEntry->Id)
-        {
-            // make sure ability has a cooldown
-            if (uint32 cooldown = abilityEntry->Cooldown)
-            {
-                caster->Abilities[i]->Cooldown = cooldown;
-                caster->Abilities[i]->OnCooldown = true;
-            }
-        }
-    }
+    if (!triggered && ability->Entry->Cooldown)
+        for (auto&& petAbility : battlePet->Abilities)
+            if (petAbility && petAbility->AbilityId == ability->Entry->Id)
+                petAbility->Cooldown = ability->Entry->Cooldown;
 
     return true;
 }
 
-void PetBattle::SwapActivePet(BattlePet* battlePet)
+void PetBattle::ExecuteTurn(PetBattleCast& cast, BattlePetAbilityTurnInfo const& turn)
+{
+    for (auto&& effectEntry : turn.Effects)
+        if (!BattlePetAbilityEffect(this, cast, effectEntry).Execute())
+            break;
+}
+
+void PetBattle::TriggerAbility(int8 source, int8 target, uint32 abilityId, uint32 abilityEffect, uint16 sourceAura)
+{
+    PetBattleEffect effect = CreateEffect(PET_BATTLE_EFFECT_TRIGGER_ABILITY, source, PET_BATTLE_EFFECT_FLAG_NONE, abilityEffect, sourceAura);
+    effect.UpdateTriggeredAbility(target, abilityId);
+    m_effects.push_back(effect);
+
+    EnterStack();
+    Cast(target, GetBattlePetAbilityInfo(abilityId), 1, PET_BATTLE_ABILITY_PROC_ON_NONE, false, sourceAura);
+    LeaveStack();
+}
+
+// abilities and auras that react to an attack
+void PetBattle::CastDamageProcs(PetBattleCast const& cast, int8 target)
+{
+    // auras that are applied by a proc join the end of the list
+    for (auto&& aura : m_auras)
+    {
+        if (aura->HasExpired() || aura->GetAbilityInfo() == cast.Ability)
+            continue;
+
+        if (aura->GetTarget() == cast.Caster || aura->GetTarget() == PET_BATTLE_OBJECT_WEATHER)
+            Cast(cast.Caster, aura->GetAbilityInfo(), 0, PET_BATTLE_ABILITY_PROC_ON_DAMAGE_DEALT, true, aura->GetId(), aura->GetTarget());
+        else if (aura->GetTarget() == target)
+            Cast(target, aura->GetAbilityInfo(), 0, PET_BATTLE_ABILITY_PROC_ON_DAMAGE_TAKEN, true, aura->GetId(), aura->GetTarget());
+    }
+
+    Cast(cast.Caster, cast.Ability, 0, PET_BATTLE_ABILITY_PROC_ON_DAMAGE_DEALT, true, cast.SourceAura);
+}
+
+// a pet triggers the auras that lie on the given objects
+void PetBattle::CastAuraProcs(int8 procType, int8 pet, std::initializer_list<int8> objects)
+{
+    for (int8 object : objects)
+        for (auto&& aura : m_auras)
+            if (!aura->HasExpired() && aura->GetTarget() == object && aura->GetAbilityInfo()->HasProc(procType))
+                Cast(pet, aura->GetAbilityInfo(), 0, procType, true, aura->GetId(), aura->GetTarget());
+}
+
+void PetBattle::ProcessAuras(PetBattleTeamIndex casterTeam)
+{
+    for (auto&& aura : m_auras)
+        if (!aura->HasExpired() && GetTeamOfObject(aura->GetCaster()) == casterTeam)
+            aura->Process();
+}
+
+void PetBattle::CastRoundEndProcs()
+{
+    // Damned gives a pet that died in this round one more, which starts now
+    for (auto&& aura : m_auras)
+        if (!aura->HasExpired() && aura->GetAbility() == BATTLE_PET_ABILITY_UNDEAD && aura->GetTurn() == 1)
+            aura->Process();
+
+    // some auras also work for dead pets
+    for (int8 pet = PET_BATTLE_OBJECT_FIRST_PET; pet < PET_BATTLE_OBJECT_MAX_PETS; ++pet)
+    {
+        auto battlePet = GetPet(pet);
+        if (!battlePet)
+            continue;
+
+        CastAuraProcs(PET_BATTLE_ABILITY_PROC_ON_ROUND_END, pet, { pet });
+        if (!battlePet->IsAlive())
+            RemoveAllAuras(pet);
+    }
+
+    m_turnLevels.back().Turn += 3;
+
+    // Humanoid (238): heals at the end of the round if it dealt damage
+    for (int8 pet = PET_BATTLE_OBJECT_FIRST_PET; pet < PET_BATTLE_OBJECT_MAX_PETS; ++pet)
+    {
+        auto battlePet = GetPet(pet);
+        if (battlePet && battlePet->IsAlive() && GetState(pet, BATTLE_PET_STATE_PASSIVE_HUMANOID) && GetState(pet, BATTLE_PET_STATE_CONDITION_DID_DAMAGE_THIS_ROUND))
+            TriggerAbility(pet, pet, BATTLE_PET_ABILITY_RECOVERY, 0, 0);
+    }
+
+    // Dragonkin (245): deals more damage in the round after it brought its enemy below half health
+    if (HasDeadFrontPet())
+        return;
+
+    for (auto&& team : m_teams)
+    {
+        int8 pet = team->GetActivePet()->GetGlobalIndex();
+        auto enemy = m_teams[!team->GetTeamIndex()]->GetActivePet();
+        if (!GetState(pet, BATTLE_PET_STATE_PASSIVE_DRAGON) || enemy->GetCurrentHealth() * 100.0f / enemy->GetMaxHealth() >= 50.0f)
+            continue;
+
+        AddAura(pet, pet, BATTLE_PET_ABILITY_DRAGONKIN, 1, 1, 0);
+        SetOwnState(pet, BATTLE_PET_STATE_PASSIVE_DRAGON, 0);
+        SendState(pet, pet, BATTLE_PET_STATE_PASSIVE_DRAGON, PET_BATTLE_EFFECT_FLAG_NONE, 0, 0);
+    }
+}
+
+// Returns true if there is another front pet now. The source is only set if an ability causes the swap.
+bool PetBattle::SwapActivePet(BattlePet* battlePet, int8 source, uint32 abilityEffect)
 {
     auto team = m_teams[battlePet->GetTeamIndex()];
     auto previousPet = team->GetActivePet();
@@ -997,126 +1022,410 @@ void PetBattle::SwapActivePet(BattlePet* battlePet)
     // swapping to the pet that is already in front passes the turn
     bool passTurn = battlePet == previousPet;
     if (!passTurn && (!team->IsValidBattlePet(battlePet) || !team->CanSwap(battlePet)))
-        return;
+        return false;
 
     // an ability that lasts multiple turns can't be cancelled by passing
     if (passTurn && team->HasMultipleTurnAbility())
-        return;
+        return false;
+
+    int8 oldIndex = previousPet->GetGlobalIndex();
+    int8 newIndex = battlePet->GetGlobalIndex();
+
+    if (!passTurn)
+        CastAuraProcs(PET_BATTLE_ABILITY_PROC_ON_SWAP_OUT, oldIndex, { oldIndex });
 
     // update team information
     team->ResetActiveAbility();
     team->SetActivePet(battlePet);
 
     // alert client of active pet swap
-    PetBattleEffect effect{ PET_BATTLE_EFFECT_ACTIVE_PET, previousPet->GetGlobalIndex(), passTurn ? PET_BATTLE_EFFECT_FLAG_SKIP_TURN : PET_BATTLE_EFFECT_FLAG_NONE };
-    effect.SetActivePet(battlePet->GetGlobalIndex());
-
-    m_effects.push_back(effect);
-}
-
-void PetBattle::UpdatePetState(BattlePet* source, BattlePet* target, uint32 abilityEffect, uint32 state, int32 value, PetBattleEffectFlags flags)
-{
-    if (!sBattlePetStateStore.LookupEntry(state))
-        return;
-
-    uint8 modifyType = BattlePetStateModifyType[state];
-    if (!modifyType)
-        return;
-
-    // make sure value is within allowed bounds
-    if (modifyType == BATTLE_PET_STATE_MODIFY_TYPE_BOOL)
-        value = value >= 1 ? 1 : 0;
-
-    if (target->States[state] == value)
-        return;
-
-    target->States[state] = value;
-
-    // notify client of state change
-    PetBattleEffect effect{ PET_BATTLE_EFFECT_SET_STATE, source->GetGlobalIndex(), flags, abilityEffect };
-    effect.SetTurn(GetTeam(source->GetTeamIndex())->GetTurn(), 1);
-    effect.UpdateState(target->GetGlobalIndex(), state, value);
-
-    m_effects.push_back(effect);
-}
-
-void PetBattle::AddAura(BattlePet* source, BattlePet* target, uint32 ability, uint32 abilityEffect, int32 duration, PetBattleEffectFlags flags, uint8 maxAllowed)
-{
-    // count current auras for ability
-    uint32 id = 0;
-    uint32 auraCount = 0;
-
-    for (auto&& aura : target->Auras)
+    PetBattleEffect effect{ PET_BATTLE_EFFECT_ACTIVE_PET, oldIndex, passTurn ? PET_BATTLE_EFFECT_FLAG_SKIP_TURN : PET_BATTLE_EFFECT_FLAG_NONE, abilityEffect };
+    if (source != PET_BATTLE_OBJECT_NONE)
     {
-        if (aura->GetId() > id)
-            id = aura->GetId();
-
-        if (!aura->HasExpired() && aura->GetAbility() == ability)
-            auraCount++;
+        AdvanceTurn(source);
+        effect.SetTurn(m_turnLevels.back().Turn, m_turnLevels.size());
     }
-
-    id++;
-
-    if (!duration && duration != -1)
-        duration++;
-
-    // notify client of aura update
-    PetBattleEffect effect{ PET_BATTLE_EFFECT_AURA_APPLY, source->GetGlobalIndex(), flags, abilityEffect };
-    effect.SetTurn(GetTeam(source->GetTeamIndex())->GetTurn(), 1);
-    effect.UpdateAura(target->GetGlobalIndex(), id, ability, duration, 0);
-
+    effect.SetActivePet(newIndex);
     m_effects.push_back(effect);
 
-    if (flags)
-        return;
+    // things that wait on the ground for the next pet
+    if (!passTurn)
+        CastAuraProcs(PET_BATTLE_ABILITY_PROC_ON_SWAP_IN, newIndex, { int8(PET_BATTLE_OBJECT_CHALLENGER_SIDE + team->GetTeamIndex()), PET_BATTLE_OBJECT_WEATHER, newIndex });
 
-    // expire auras above the allowed count
-    if (maxAllowed && auraCount >= maxAllowed)
+    return !passTurn;
+}
+
+// Returns false if the pet is already dead. The health isn't changed, some abilities only make a pet count as dead.
+bool PetBattle::KillPet(int8 killer, int8 victim, uint32 abilityEffect, uint16 sourceAura)
+{
+    auto battlePet = GetPet(victim);
+    if (!battlePet || !battlePet->IsAlive())
+        return false;
+
+    auto victimTeam = m_teams[battlePet->GetTeamIndex()];
+    if (victimTeam->GetActivePet() == battlePet)
+        victimTeam->ResetActiveAbility();
+
+    // it counts as dead from now on, effects that follow from the removed auras can't hit it anymore
+    SetOwnState(victim, BATTLE_PET_STATE_IS_DEAD, 1);
+
+    // auras that do something at the end of the round stay until then, they can bring the pet back
+    for (auto&& aura : m_auras)
+        if (!aura->HasExpired() && aura->GetTarget() == victim && !(aura->GetCaster() == victim && aura->GetAbilityInfo()->HasProc(PET_BATTLE_ABILITY_PROC_ON_ROUND_END)))
+            aura->Remove(0, killer);
+
+    SendState(killer, victim, BATTLE_PET_STATE_IS_DEAD, PET_BATTLE_EFFECT_FLAG_NONE, abilityEffect, sourceAura);
+
+    if (std::find(m_deadPets.begin(), m_deadPets.end(), victim) == m_deadPets.end())
+        m_deadPets.push_back(victim);
+
+    return true;
+}
+
+void PetBattle::RevivePet(int8 source, int8 target, uint32 abilityEffect, uint16 sourceAura)
+{
+    SetOwnState(target, BATTLE_PET_STATE_IS_DEAD, 0);
+    SetOwnState(target, BATTLE_PET_STATE_HAS_CORPSE, 0);
+    SendState(source, target, BATTLE_PET_STATE_IS_DEAD, PET_BATTLE_EFFECT_FLAG_NONE, abilityEffect, sourceAura);
+
+    m_deadPets.erase(std::remove(m_deadPets.begin(), m_deadPets.end(), target), m_deadPets.end());
+}
+
+void PetBattle::Catch(int8 source, int8 target, uint32 abilityEffect)
+{
+    KillPet(source, target, abilityEffect, 0);
+    m_cagedPet = GetPet(target);
+}
+
+// makes the ability that the front pet uses in this round unusable for some time
+bool PetBattle::LockActiveAbility(int8 target, int32 rounds)
+{
+    auto battlePet = GetPet(target);
+    if (!battlePet)
+        return false;
+
+    uint32 activeAbility = m_teams[battlePet->GetTeamIndex()]->ActiveAbility.AbilityId;
+    for (auto&& ability : battlePet->Abilities)
     {
-        uint8 removeCount = 1 + auraCount - maxAllowed;
-        for (auto&& aura : target->Auras)
+        if (ability && ability->AbilityId == activeAbility)
         {
-            if (!removeCount)
-                continue;
-
-            if (!aura->HasExpired() && aura->GetAbility() == ability)
-            {
-                aura->Expire();
-                removeCount--;
-            }
+            ability->Cooldown = rounds;
+            return true;
         }
     }
 
-    // create and apply aura
-    auto aura = new BattlePetAura(this, id, ability, abilityEffect, source, target, duration);
-    target->Auras.emplace_back(aura);
-
-    aura->OnApply();
+    return false;
 }
 
-void PetBattle::Kill(BattlePet* killer, BattlePet* victim, uint32 abilityEffect, PetBattleEffectFlags flags)
+// -------------------------------------------------------------------------------
+
+BattlePet* PetBattle::GetPet(int8 index) const
 {
-    auto victimTeam = m_teams[victim->GetTeamIndex()];
-    if (victimTeam->GetActivePet() == victim)
-        victimTeam->ResetActiveAbility();
+    if (index < PET_BATTLE_OBJECT_FIRST_PET || index >= PET_BATTLE_OBJECT_MAX_PETS)
+        return nullptr;
 
-    // remove any auras the victim has
-    for (auto&& aura : victim->Auras)
-        aura->Expire();
-
-    UpdatePetState(killer, victim, abilityEffect, BATTLE_PET_STATE_IS_DEAD, 1, flags);
-
-    if (std::find(m_deadPets.begin(), m_deadPets.end(), victim->GetGlobalIndex()) == m_deadPets.end())
-        m_deadPets.push_back(victim->GetGlobalIndex());
+    auto team = m_teams[index / PET_BATTLE_MAX_TEAM_PETS];
+    size_t localIndex = index % PET_BATTLE_MAX_TEAM_PETS;
+    return team && localIndex < team->BattlePets.size() ? team->BattlePets[localIndex] : nullptr;
 }
 
-void PetBattle::Catch(BattlePet* source, BattlePet* target, uint32 abilityEffect)
+// only for pets and the ground of a team, the weather belongs to nobody
+PetBattleTeamIndex PetBattle::GetTeamOfObject(int8 object)
 {
-    Kill(source, target, abilityEffect, PET_BATTLE_EFFECT_FLAG_NONE);
-    m_cagedPet = target;
+    if (object < PET_BATTLE_OBJECT_MAX_PETS)
+        return object < PET_BATTLE_MAX_TEAM_PETS ? PET_BATTLE_TEAM_CHALLANGER : PET_BATTLE_TEAM_OPPONENT;
+
+    return object == PET_BATTLE_OBJECT_OPPONENT_SIDE ? PET_BATTLE_TEAM_OPPONENT : PET_BATTLE_TEAM_CHALLANGER;
 }
 
-typedef std::vector<BattlePet*> ActivePetStore;
+int32 PetBattle::GetOwnState(int8 object, uint32 state) const
+{
+    if (state >= BATTLE_PET_MAX_STATES || object < PET_BATTLE_OBJECT_FIRST_PET || object >= PET_BATTLE_OBJECT_MAX)
+        return 0;
+
+    if (object >= PET_BATTLE_OBJECT_MAX_PETS)
+        return m_fieldStates[object - PET_BATTLE_OBJECT_MAX_PETS][state];
+
+    auto battlePet = GetPet(object);
+    return battlePet ? battlePet->States[state] : 0;
+}
+
+int32 PetBattle::GetState(int8 object, uint32 state) const
+{
+    int32 value = GetOwnState(object, state);
+    if (object < PET_BATTLE_OBJECT_MAX_PETS)
+        value += GetOwnState(PET_BATTLE_OBJECT_CHALLENGER_SIDE + GetTeamOfObject(object), state);
+    if (object != PET_BATTLE_OBJECT_WEATHER)
+        value += GetOwnState(PET_BATTLE_OBJECT_WEATHER, state);
+
+    return value;
+}
+
+void PetBattle::SetOwnState(int8 object, uint32 state, int32 value)
+{
+    if (state >= BATTLE_PET_MAX_STATES || object < PET_BATTLE_OBJECT_FIRST_PET || object >= PET_BATTLE_OBJECT_MAX)
+        return;
+
+    if (object >= PET_BATTLE_OBJECT_MAX_PETS)
+        m_fieldStates[object - PET_BATTLE_OBJECT_MAX_PETS][state] = value;
+    else if (auto battlePet = GetPet(object))
+        battlePet->States[state] = value;
+}
+
+// -------------------------------------------------------------------------------
+
+void PetBattle::AddAura(int8 caster, int8 target, uint32 abilityId, int32 duration, uint8 maxAllowed, uint32 abilityEffect, uint32 flags, uint16 sourceAura)
+{
+    auto abilityInfo = GetBattlePetAbilityInfo(abilityId);
+    if (!abilityInfo)
+        return;
+
+    // an aura starts again if the target can't have another one
+    uint8 count = 0;
+    for (auto&& aura : m_auras)
+    {
+        if (aura->HasExpired() || aura->GetTarget() != target || aura->GetAbilityInfo() != abilityInfo)
+            continue;
+
+        if (++count >= maxAllowed)
+        {
+            aura->Refresh(duration, flags);
+            return;
+        }
+    }
+
+    uint16 id = m_lastAuraId + 1;
+
+    // notify client of aura update
+    if (!(abilityInfo->Entry->Flags & BATTLE_PET_ABILITY_FLAG_HIDDEN))
+    {
+        PetBattleEffect effect = CreateEffect(PET_BATTLE_EFFECT_AURA_APPLY, caster, flags, abilityEffect, sourceAura);
+        effect.UpdateAura(target, id, abilityId, duration, 0);
+        m_effects.push_back(effect);
+    }
+
+    // the client also shows an aura that missed or was blocked
+    if (flags & PET_BATTLE_EFFECT_FAIL_MASK)
+        return;
+
+    m_lastAuraId = id;
+    m_auras.emplace_back(new BattlePetAura(this, id, abilityInfo, caster, target, duration, abilityEffect, sourceAura));
+    m_auras.back()->OnApply();
+}
+
+void PetBattle::RemoveAura(BattlePetAura* aura, uint32 abilityEffect, int8 source)
+{
+    aura->Remove(abilityEffect, source);
+}
+
+// passive abilities can't be removed this way
+void PetBattle::RemoveAllAuras(int8 target, uint32 exceptAbility)
+{
+    for (auto&& aura : m_auras)
+        if (!aura->HasExpired() && aura->GetTarget() == target && aura->GetAbility() != exceptAbility && !(aura->GetAbilityInfo()->Entry->Flags & BATTLE_PET_ABILITY_FLAG_HIDDEN))
+            aura->Remove(0, PET_BATTLE_OBJECT_NONE);
+}
+
+void PetBattle::RemoveAurasWithState(int8 target, uint32 state, uint32 abilityEffect)
+{
+    for (auto&& aura : m_auras)
+    {
+        if (aura->HasExpired() || aura->GetTarget() != target)
+            continue;
+
+        auto& states = aura->GetAbilityInfo()->States;
+        if (std::any_of(states.begin(), states.end(), [state](BattlePetAbilityStateEntry const* stateEntry) { return stateEntry->StateId == state; }))
+            aura->Remove(abilityEffect, PET_BATTLE_OBJECT_NONE);
+    }
+}
+
+void PetBattle::RefreshAuras(int8 target, uint32 abilityId, int32 duration)
+{
+    for (auto&& aura : m_auras)
+        if (!aura->HasExpired() && aura->GetTarget() == target && aura->GetAbility() == abilityId)
+            aura->Refresh(duration, PET_BATTLE_EFFECT_FLAG_NONE);
+}
+
+// auras are only deleted when no ability is running anymore
+void PetBattle::RemoveExpiredAuras()
+{
+    m_auras.remove_if([](std::unique_ptr<BattlePetAura> const& aura) { return aura->HasExpired(); });
+}
+
+BattlePetAura* PetBattle::GetAura(int8 target, uint32 abilityId) const
+{
+    for (auto&& aura : m_auras)
+        if (!aura->HasExpired() && aura->GetTarget() == target && aura->GetAbility() == abilityId)
+            return aura.get();
+
+    return nullptr;
+}
+
+BattlePetAura* PetBattle::GetAuraById(uint32 id) const
+{
+    for (auto&& aura : m_auras)
+        if (!aura->HasExpired() && aura->GetId() == id)
+            return aura.get();
+
+    return nullptr;
+}
+
+BattlePetAura* PetBattle::GetBlockingAura(int8 target) const
+{
+    for (auto&& aura : m_auras)
+        if (!aura->HasExpired() && aura->GetTarget() == target && aura->GetCharges() > 0)
+            return aura.get();
+
+    return nullptr;
+}
+
+// -------------------------------------------------------------------------------
+
+// tells the client if the speed or the maximum health of a pet changed
+void PetBattle::UpdateStats(int8 pet, uint32 abilityEffect, uint16 sourceAura)
+{
+    auto battlePet = GetPet(pet);
+    if (!battlePet)
+        return;
+
+    PetStats& stats = m_petStats[pet];
+    if (stats.Speed != battlePet->GetSpeed())
+    {
+        stats.Speed = battlePet->GetSpeed();
+
+        PetBattleEffect effect = CreateEffect(PET_BATTLE_EFFECT_SET_SPEED, pet, PET_BATTLE_EFFECT_FLAG_NONE, abilityEffect, sourceAura);
+        effect.UpdateStat(pet, stats.Speed);
+        m_effects.push_back(effect);
+    }
+
+    if (stats.MaxHealth != battlePet->GetMaxHealth())
+    {
+        SendMaxHealth(pet, pet, abilityEffect, sourceAura);
+        if (battlePet->GetCurrentHealth() > battlePet->GetMaxHealth())
+        {
+            battlePet->SetCurrentHealth(battlePet->GetMaxHealth());
+            SendHealth(pet, pet, PET_BATTLE_EFFECT_FLAG_NONE, abilityEffect, sourceAura);
+        }
+    }
+}
+
+// the maximum health of every pet that is affected by the object changed
+void PetBattle::UpdateMaxHealth(int8 source, int8 object, uint32 abilityEffect, uint16 sourceAura)
+{
+    for (int8 pet = PET_BATTLE_OBJECT_FIRST_PET; pet < PET_BATTLE_OBJECT_MAX_PETS; ++pet)
+    {
+        auto battlePet = GetPet(pet);
+        if (!battlePet)
+            continue;
+
+        if (object != pet && object != PET_BATTLE_OBJECT_WEATHER && object != PET_BATTLE_OBJECT_CHALLENGER_SIDE + GetTeamOfObject(pet))
+            continue;
+
+        SendMaxHealth(source, pet, abilityEffect, sourceAura);
+
+        // the current health can't stay above it
+        if (battlePet->GetCurrentHealth() > battlePet->GetMaxHealth())
+            battlePet->SetCurrentHealth(battlePet->GetMaxHealth());
+
+        SendHealth(source, pet, PET_BATTLE_EFFECT_FLAG_NONE, abilityEffect, sourceAura);
+    }
+}
+
+void PetBattle::EnterStack()
+{
+    TurnLevel level = m_turnLevels.back();
+    m_turnLevels.push_back(level);
+}
+
+void PetBattle::LeaveStack()
+{
+    m_turnLevels.pop_back();
+}
+
+void PetBattle::ResetTurns()
+{
+    m_turnLevels.assign(1, TurnLevel());
+}
+
+void PetBattle::AdvanceTurn(int8 source)
+{
+    TurnLevel& level = m_turnLevels.back();
+    if (level.Source == source)
+        return;
+
+    ++level.Turn;
+    level.Source = source;
+}
+
+PetBattleEffect PetBattle::CreateEffect(PetBattleEffectType type, int8 source, uint32 flags, uint32 abilityEffect, uint16 sourceAura)
+{
+    AdvanceTurn(source);
+
+    PetBattleEffect effect{ type, source, flags, abilityEffect };
+    effect.SetTurn(m_turnLevels.back().Turn, m_turnLevels.size());
+    effect.SetSourceAura(sourceAura);
+    return effect;
+}
+
+void PetBattle::SendHealth(int8 source, int8 target, uint32 flags, uint32 abilityEffect, uint16 sourceAura)
+{
+    PetBattleEffect effect = CreateEffect(PET_BATTLE_EFFECT_SET_HEALTH, source, flags, abilityEffect, sourceAura);
+    effect.UpdateHealth(target, GetPet(target)->GetCurrentHealth());
+    m_effects.push_back(effect);
+}
+
+void PetBattle::SendMaxHealth(int8 source, int8 pet, uint32 abilityEffect, uint16 sourceAura)
+{
+    m_petStats[pet].MaxHealth = GetPet(pet)->GetMaxHealth();
+
+    PetBattleEffect effect = CreateEffect(PET_BATTLE_EFFECT_SET_MAX_HEALTH, source, PET_BATTLE_EFFECT_FLAG_NONE, abilityEffect, sourceAura);
+    effect.UpdateStat(pet, m_petStats[pet].MaxHealth);
+    m_effects.push_back(effect);
+}
+
+void PetBattle::SendState(int8 source, int8 target, uint32 state, uint32 flags, uint32 abilityEffect, uint16 sourceAura)
+{
+    // these are only used by the server
+    switch (state)
+    {
+        case BATTLE_PET_STATE_START_HEALTH:
+        case BATTLE_PET_STATE_START_LEVEL:
+        case BATTLE_PET_STATE_STAT_SPEED:
+        case BATTLE_PET_STATE_RAMPING_DAMAGE_ID:
+        case BATTLE_PET_STATE_RAMPING_DAMAGE_USES:
+        case BATTLE_PET_STATE_CONDITION_WAS_DAMAGED_THIS_ROUND:
+        case BATTLE_PET_STATE_LAST_HIT_TAKEN:
+        case BATTLE_PET_STATE_LAST_HIT_DEALT:
+        case BATTLE_PET_STATE_SWAP_OUT_LOCK:
+        case BATTLE_PET_STATE_IS_OBJECT:
+        case BATTLE_PET_STATE_BLOCKED_ATTACKS:
+        case BATTLE_PET_STATE_MOD_PET_TYPE_DAMAGE_DEALT_PCT:
+        case BATTLE_PET_STATE_MOD_PET_TYPE_ID:
+        case BATTLE_PET_STATE_INTERNAL_CAPTURE_BOOST:
+        case BATTLE_PET_STATE_INTERNAL_EFFECT_SUCCEEDED:
+        case BATTLE_PET_STATE_HAS_CORPSE:
+        case BATTLE_PET_STATE_BLOCKS_OWN_ATTACKS:
+        case BATTLE_PET_STATE_CONDITION_DID_DAMAGE_THIS_ROUND:
+        case BATTLE_PET_STATE_LAST_HEALTH_BEFORE_DEATH:
+            return;
+        default:
+            break;
+    }
+
+    if (!sBattlePetStateStore.LookupEntry(state))
+        return;
+
+    PetBattleEffect effect = CreateEffect(PET_BATTLE_EFFECT_SET_STATE, source, flags, abilityEffect, sourceAura);
+    effect.UpdateState(target, state, GetOwnState(target, state));
+    m_effects.push_back(effect);
+}
+
+void PetBattle::SendCatch(int8 source, int8 target, bool caught, uint32 abilityEffect, uint16 sourceAura)
+{
+    PetBattleEffect effect = CreateEffect(PET_BATTLE_EFFECT_CATCH, source, caught ? PET_BATTLE_EFFECT_FLAG_NONE : PET_BATTLE_EFFECT_FLAG_MISS, abilityEffect, sourceAura);
+    effect.UpdateStat(target, caught ? 1 : 0);
+    m_effects.push_back(effect);
+}
 
 PetBattleTeamIndex PetBattle::GetFirstAttackingTeam()
 {
@@ -1300,7 +1609,7 @@ void PetBattle::SendInitialUpdate(Player * player)
                 data << uint8(i);
                 if (true)
                     data << uint8(pet->GetGlobalIndex());
-                data << uint16(pet->Abilities[i]->Cooldown);
+                data << uint16(std::max<int16>(pet->Abilities[i]->Cooldown, 0));
                 data << uint16(pet->Abilities[i]->Lockdown);
             }
 
@@ -1449,14 +1758,11 @@ void PetBattle::SendRoundResults()
 
     m_effects.clear();
     m_deadPets.clear();
+    ResetTurns();
 }
 
 void PetBattle::SendRoundResult(Player* player)
 {
-    auto team = m_teams[PET_BATTLE_TEAM_CHALLANGER];
-    if (GetType() != PET_BATTLE_TYPE_PVE && m_teams[PET_BATTLE_TEAM_OPPONENT]->GetOwner() == player)
-        team = m_teams[PET_BATTLE_TEAM_OPPONENT];
-
     WorldPacket data(SMSG_PET_BATTLE_ROUND_RESULT, 300);
 
     for (auto&& team : m_teams)
@@ -1471,12 +1777,10 @@ void PetBattle::SendRoundResult(Player* player)
 
     for (auto&& effect : m_effects)
     {
-        bool unk6 = false;
-
         data.WriteBit(!effect.GetAbilityEffect());
         data.WriteBit(!effect.GetType());
         data.WriteBits(effect.Targets.size(), 25);
-        data.WriteBit(!unk6);
+        data.WriteBit(!effect.GetSourceAura());
 
         for (auto&& target : effect.Targets)
         {
@@ -1500,7 +1804,7 @@ void PetBattle::SendRoundResult(Player* player)
                 data.WriteBit(1);
             }
             if (target.Type == PET_BATTLE_EFFECT_TARGET_EX_TRIGGER_ABILITY)
-                data.WriteBit(1);
+                data.WriteBit(!targetData.TriggeredAbility);
             if (target.Type == PET_BATTLE_EFFECT_TARGET_EX_STATE)
             {
                 data.WriteBit(!targetData.State.Value);
@@ -1530,22 +1834,20 @@ void PetBattle::SendRoundResult(Player* player)
     };
 
     std::vector<CooldownInfo> cooldowns;
-    for (auto&& pet : team->BattlePets)
+    for (auto&& team : m_teams)
     {
-        for (uint8 i = 0; i < BATTLE_PET_MAX_ABILITIES; i++)
+        for (auto&& pet : team->BattlePets)
         {
-            BattlePetAbility* ability = pet->Abilities[i].get();
-            if (!ability)
-                continue;
+            for (uint8 i = 0; i < BATTLE_PET_MAX_ABILITIES; i++)
+            {
+                // also sent once when it reaches 0
+                BattlePetAbility* ability = pet->Abilities[i].get();
+                if (!ability || ability->Cooldown < 0)
+                    continue;
 
-            if (!ability->OnCooldown)
-                continue;
-
-            if (!ability->Cooldown)
-                ability->OnCooldown = false;
-
-            data.WriteBit(0);
-            cooldowns.push_back({ i, ability, pet->GetGlobalIndex() });
+                data.WriteBit(0);
+                cooldowns.push_back({ i, ability, pet->GetGlobalIndex() });
+            }
         }
     }
 
@@ -1564,13 +1866,11 @@ void PetBattle::SendRoundResult(Player* player)
 
     for (auto&& effect : m_effects)
     {
-        bool unk6 = false;
-
         if (uint16 flags = effect.GetFlags())
             data << uint16(flags);
 
-        if (unk6)
-            data << uint16(0);
+        if (uint16 sourceAura = effect.GetSourceAura())
+            data << uint16(sourceAura);
 
         if (uint32 abilityEffect = effect.GetAbilityEffect())
             data << uint32(abilityEffect);
@@ -1608,8 +1908,8 @@ void PetBattle::SendRoundResult(Player* player)
             }
             if (target.Type == PET_BATTLE_EFFECT_TARGET_EX_PET && targetData.Health)
                 data << uint32(targetData.Health);
-            if (target.Type == PET_BATTLE_EFFECT_TARGET_EX_TRIGGER_ABILITY)
-                data << uint32(0);
+            if (target.Type == PET_BATTLE_EFFECT_TARGET_EX_TRIGGER_ABILITY && targetData.TriggeredAbility)
+                data << uint32(targetData.TriggeredAbility);
             if (target.Type == PET_BATTLE_EFFECT_TARGET_EX_NPC_EMOTE)
                 data << uint32(0);
         }
@@ -1750,6 +2050,16 @@ void PetBattleEffect::UpdateStat(int8 targetPet, uint32 value)
     target.Type = PET_BATTLE_EFFECT_TARGET_EX_STAT_CHANGE;
     target.Target = targetPet;
     target.Data.StatValue = value;
+
+    Targets.push_back(target);
+}
+
+void PetBattleEffect::UpdateTriggeredAbility(int8 targetPet, uint32 ability)
+{
+    PetBattleEffectTarget target;
+    target.Type = PET_BATTLE_EFFECT_TARGET_EX_TRIGGER_ABILITY;
+    target.Target = targetPet;
+    target.Data.TriggeredAbility = ability;
 
     Targets.push_back(target);
 }

@@ -20,44 +20,51 @@
 
 #include "Common.h"
 
-class BattlePet;
 class PetBattle;
+class PetBattleEffect;
+struct BattlePetAbilityInfo;
 
-//              stateId  value
-typedef std::map<uint32, int32> AuraStateStore;
-
+// Lies on a pet, on the ground of a team or on the whole battlefield (weather), see PetBattleObjectIndex.
 class BattlePetAura
 {
 public:
-    BattlePetAura(PetBattle* petBattle, uint32 id, uint32 ability, uint32 trigger, BattlePet* caster, BattlePet* target, int32 duration)
-        : m_id(id), m_ability(ability), m_duration(duration), m_maxDuration(duration), m_caster(caster), m_target(target),
-        m_petBattle(petBattle) { }
+    BattlePetAura(PetBattle* petBattle, uint16 id, BattlePetAbilityInfo const* ability, int8 caster, int8 target, int32 duration, uint32 abilityEffect, uint16 sourceAura)
+        : m_petBattle(petBattle), m_ability(ability), m_id(id), m_caster(caster), m_target(target), m_duration(duration), m_maxDuration(duration),
+        m_abilityEffect(abilityEffect), m_sourceAura(sourceAura) { }
 
-    uint32 GetId() { return m_id; }
-    uint32 GetAbility() { return m_ability; }
-    int32 GetDuration() { return m_duration; }
-    int32 GetTurn() { return m_turn; }
-    bool HasExpired() { return m_expired; }
+    uint16 GetId() const { return m_id; }
+    BattlePetAbilityInfo const* GetAbilityInfo() const { return m_ability; }
+    uint32 GetAbility() const;
+    int8 GetCaster() const { return m_caster; }
+    int8 GetTarget() const { return m_target; }
+    int32 GetDuration() const { return m_duration; }
+    int32 GetTurn() const { return m_turn; }
+    int32 GetCharges() const { return m_charges; }
+    bool HasExpired() const { return m_expired; }
 
     void OnApply();
-    void OnExpire();
     void Process();
-    void Expire();
+    void Refresh(int32 duration, uint32 flags);
+    void Remove(uint32 abilityEffect, int8 source);
+    void UseCharge() { --m_charges; }
 
 private:
-    uint32 m_id;
-    uint32 m_ability;
-    uint32 m_trigger = 0;                           // ability effect that trigger aura
+    void ModifyStates(bool apply, int8 source);
+    void Expire(int8 source);
+    void Send(PetBattleEffect const& effect);
+
+    PetBattle* m_petBattle;                         // parent pet battle
+    BattlePetAbilityInfo const* m_ability;
+    uint16 m_id;                                    // unique in the battle
+    int8 m_caster;
+    int8 m_target;
     int32 m_turn = 1;
-    int32 m_duration;                               // duration remaining
+    int32 m_duration;                               // rounds remaining, -1 if it stays until it is removed
     int32 m_maxDuration;
-
-    AuraStateStore m_auraStates;                    // contains states modified by the aura
-
-    BattlePet* m_caster;
-    BattlePet* m_target;
-    PetBattle* m_petBattle;                   // parent pet battle
-    bool m_expired = false;
+    int32 m_charges = -1;                           // attacks it can still block, -1 if it doesn't block any
+    uint32 m_abilityEffect;                         // effect that applied the aura
+    uint16 m_sourceAura;                            // aura that applied this one
+    bool m_expired = false;                         // it only gets deleted at the end of the round
 };
 
 #endif // !BATTLE_PET_AURA_H

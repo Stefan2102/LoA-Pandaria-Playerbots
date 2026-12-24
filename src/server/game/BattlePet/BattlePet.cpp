@@ -46,7 +46,6 @@ void BattlePet::InitialiseStates(bool newBattlePet)
     m_mainStates.fill(0);
 
     States[BATTLE_PET_STATE_STAT_CRITICAL_CHANCE] = 5;
-    States[BATTLE_PET_STATE_MOD_PET_TYPE_ID] = m_family;
 
     // set passive ability states
     static const uint32 familtyPassiveStates[BATTLE_PET_FAMILY_COUNT] =
@@ -152,22 +151,23 @@ void BattlePet::InitialiseAbilities(bool wild)
                     std::abort();
                     break;
             }
-            if (wild && roll_chance_i(50))
+            // the pets of wild teams and trainers mostly use the abilities of the higher levels
+            if (wild && roll_chance_i(80))
                 abilityEntry = abilityPair.SecondTier;
         }
 
         auto battlePetAbility = new BattlePetAbility();
         battlePetAbility->AbilityId = abilityEntry->AbilityId;
-        battlePetAbility->OnCooldown = false;
-        battlePetAbility->Cooldown = 0;
+        battlePetAbility->Cooldown = -1;
         battlePetAbility->Lockdown = 0;
         Abilities[i].reset(battlePetAbility);
     }
 }
 
-void BattlePet::SetBattleInfo(PetBattleTeamIndex teamIndex, int8 globalPetId)
+void BattlePet::SetBattleInfo(PetBattle* petBattle, PetBattleTeamIndex teamIndex, int8 globalPetId)
 {
     ASSERT(globalPetId >= 0);
+    m_petBattle = petBattle;
     m_teamIndex = teamIndex;
     m_globalIndex = globalPetId;
     m_oldLevel = m_level;
@@ -176,10 +176,20 @@ void BattlePet::SetBattleInfo(PetBattleTeamIndex teamIndex, int8 globalPetId)
     {
         if (!ability)
             continue;
-        ability->OnCooldown = false;
-        ability->Cooldown = 0;
+        ability->Cooldown = -1;
         ability->Lockdown = 0;
     }
+}
+
+// forgets everything that happened to the pet during the battle, except its health
+void BattlePet::LeaveBattle()
+{
+    m_petBattle = nullptr;
+    InitialiseStates(false);
+
+    // the maximum can have been higher during the battle
+    if (m_curHealth > m_maxHealth)
+        m_curHealth = m_maxHealth;
 }
 
 void BattlePet::CalculateStats(bool currentHealth)
@@ -222,8 +232,8 @@ void BattlePet::UnSetFlag(uint16 flag)
 
 void BattlePet::SetCurrentHealth(uint32 health)
 {
-    if (health > m_maxHealth)
-        health = m_maxHealth;
+    if (health > GetMaxHealth())
+        health = GetMaxHealth();
 
     if (!IsAlive() && health)
         States[BATTLE_PET_STATE_IS_DEAD] = 0;
@@ -300,51 +310,24 @@ void BattlePet::SetLevel(uint8 level)
         GetOwner()->KilledMonsterCredit(65876);
 }
 
+uint16 BattlePet::GetMaxHealth() const
+{
+    if (!m_petBattle)
+        return m_maxHealth;
+
+    // both also count for the auras of the team and the weather
+    int32 health = m_maxHealth + States[BATTLE_PET_STATE_START_LEVEL] * m_petBattle->GetState(m_globalIndex, BATTLE_PET_STATE_MAX_HEALTH_BONUS) / 100;
+    health += CalculatePct(health, m_petBattle->GetState(m_globalIndex, BATTLE_PET_STATE_MAX_HEALTH_PCT));
+    return std::max(health, 1);
+}
+
 uint16 BattlePet::GetSpeed() const
 {
-    int32 modPercent = States[BATTLE_PET_STATE_MOD_SPEED_PERCENT];
-
-    // Flying (239)
-    // Flying creatures gain 50% extra speed while above 50% health
-    if (States[BATTLE_PET_STATE_PASSIVE_FLYING])
-        if ((GetCurrentHealth() * 100 / GetMaxHealth()) > 50)
-            modPercent += 50;
-
-    return (States[BATTLE_PET_STATE_STAT_SPEED] + CalculatePct(States[BATTLE_PET_STATE_STAT_SPEED], modPercent)) / 100;
+    int32 speed = States[BATTLE_PET_STATE_STAT_SPEED];
+    return std::max(speed + CalculatePct(speed, States[BATTLE_PET_STATE_MOD_SPEED_PERCENT]), 0) / 100;
 }
 
 uint16 BattlePet::GetPower() const
 {
-    return (States[BATTLE_PET_STATE_STAT_POWER] + CalculatePct(States[BATTLE_PET_STATE_STAT_POWER], States[BATTLE_PET_STATE_MOD_DAMAGE_DEALT_PCT])) / 100;
-}
-
-void BattlePet::ResetMechanicStates()
-{
-    States[BATTLE_PET_STATE_MECHANIC_POISONED]  = 0;
-    States[BATTLE_PET_STATE_MECHANIC_STUNNED]   = 0;
-    States[BATTLE_PET_STATE_MOD_SPEED_PERCENT]  = 0;
-    States[BATTLE_PET_STATE_UNTARGETABLE]       = 0;
-    States[BATTLE_PET_STATE_UNDERGROUND]        = 0;
-    States[BATTLE_PET_STATE_MECHANIC_FLYING]    = 0;
-    States[BATTLE_PET_STATE_MECHANIC_BURNING]   = 0;
-    States[BATTLE_PET_STATE_TURN_LOCK]          = 0;
-    States[BATTLE_PET_STATE_SWAP_OUT_LOCK]      = 0;
-    States[BATTLE_PET_STATE_MECHANIC_CHILLED]   = 0;
-    States[BATTLE_PET_STATE_MECHANIC_WEBBED]    = 0;
-    States[BATTLE_PET_STATE_MECHANIC_INVISIBLE] = 0;
-    States[BATTLE_PET_STATE_UNKILLABLE]         = 0;
-    States[BATTLE_PET_STATE_MECHANIC_BLEEDING]  = 0;
-    States[BATTLE_PET_STATE_MECHANIC_BLIND]     = 0;
-    States[BATTLE_PET_STATE_SWAP_IN_LOCK]       = 0;
-    States[BATTLE_PET_STATE_MECHANIC_BOMB]      = 0;
-    States[BATTLE_PET_STATE_RESILITANT]         = 0;
-}
-
-BattlePetAura* BattlePet::GetAura(uint32 abilityId)
-{
-    for (auto&& aura : Auras)
-        if (aura->GetAbility() == abilityId && !aura->HasExpired())
-            return aura.get();
-
-    return nullptr;
+    return States[BATTLE_PET_STATE_STAT_POWER] / 100;
 }

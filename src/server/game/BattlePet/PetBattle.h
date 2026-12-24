@@ -147,9 +147,11 @@ public:
     bool IsValidBattlePet(BattlePet* battlePet) const;
 
     void GetAvaliablePets(BattlePetStore &avaliablePets) const;
+    void GetBackPets(BattlePetStore& backPets) const;
     bool CanSwap(BattlePet* battlePet = nullptr) const;
 
     bool HasMultipleTurnAbility() const;
+    bool CanAct() const;
 
     bool IsReady() const { return m_ready; }
 
@@ -169,12 +171,6 @@ public:
 
     void ResetActiveAbility();
 
-    bool HasAuras();
-    void ProcessAuras();
-    void RemoveExpiredAuras();
-
-    void SetTurn(uint32 turn) { m_turn = turn; }
-    uint32 GetTurn() const { return m_turn; }
     void ReduceCooldowns();
     void TurnFinished();
     void ChooseComputerMove();
@@ -198,7 +194,6 @@ private:
     std::vector<std::unique_ptr<BattlePet>> m_computerPets; // pets of a trainer and wild pets only exist during the battle
     BattlePet* m_activePet = nullptr;
     PetBattleTeamIndex m_teamIndex;
-    uint32 m_turn = 0;
     bool m_ready = false;
     PendingRoundMove m_pendingMove;
 };
@@ -240,6 +235,8 @@ struct PetBattleEffectTarget
             uint32 StateId;
             uint32 Value;
         } State;
+
+        uint32 TriggeredAbility;
     } Data;
 };
 
@@ -281,44 +278,46 @@ enum PetBattleEffectFlags : uint32
     PET_BATTLE_EFFECT_FLAG_STRONG           = 0x00400,
     PET_BATTLE_EFFECT_FLAG_WEAK             = 0x00800,
     PET_BATTLE_EFFECT_FLAG_HIT              = 0x01000,  // probably
-    PET_BATTLE_EFFECT_FLAG_PERIODIC         = 0x10000,  // custom flag (better way of doing this?)
+    PET_BATTLE_EFFECT_FLAG_REFRESH          = 0x02000,  // an aura starts again
 
-    PET_BATTLE_EFFECT_FAIL_MAKS = PET_BATTLE_EFFECT_FLAG_MISS | PET_BATTLE_EFFECT_FLAG_BLOCKED | PET_BATTLE_EFFECT_FLAG_DODGE | PET_BATTLE_EFFECT_FLAG_REFLECT | PET_BATTLE_EFFECT_FLAG_IMMUNE,
+    PET_BATTLE_EFFECT_FAIL_MASK = PET_BATTLE_EFFECT_FLAG_SKIP_TURN | PET_BATTLE_EFFECT_FLAG_MISS | PET_BATTLE_EFFECT_FLAG_BLOCKED | PET_BATTLE_EFFECT_FLAG_DODGE
+        | PET_BATTLE_EFFECT_FLAG_REFLECT | PET_BATTLE_EFFECT_FLAG_ABSORB | PET_BATTLE_EFFECT_FLAG_IMMUNE
 };
-
-inline void operator|=(PetBattleEffectFlags& lhs, PetBattleEffectFlags rhs) { lhs = PetBattleEffectFlags(lhs | rhs); }
 
 class PetBattleEffect
 {
 public:
-    PetBattleEffect(PetBattleEffectType type, int8 source = PET_BATTLE_NULL_PET_INDEX, PetBattleEffectFlags flags = PET_BATTLE_EFFECT_FLAG_NONE, uint32 abilityEffect = 0)
+    PetBattleEffect(PetBattleEffectType type, int8 source = PET_BATTLE_NULL_PET_INDEX, uint32 flags = PET_BATTLE_EFFECT_FLAG_NONE, uint32 abilityEffect = 0)
         : m_type(type), m_source(source), m_flags(flags), m_abilityEffect(abilityEffect) { }
 
     PetBattleEffectType GetType() const { return m_type; }
-    PetBattleEffectFlags GetFlags() const { return m_flags; }
+    uint32 GetFlags() const { return m_flags; }
     int8 GetSource() const { return m_source; }
     uint32 GetAbilityEffect() const { return m_abilityEffect; }
     uint16 GetTurn() const { return m_turn; }
     uint8 GetStackDepth() const { return m_stackDepth; }
+    uint16 GetSourceAura() const { return m_sourceAura; }
 
-    void SetTurn(uint8 turn, uint8 stackDepth) { m_turn = turn; m_stackDepth = stackDepth; }
-    void SetAbilityEffect(uint32 abilityEffect) { m_abilityEffect = abilityEffect; }
+    void SetTurn(uint16 turn, uint8 stackDepth) { m_turn = turn; m_stackDepth = stackDepth; }
+    void SetSourceAura(uint16 sourceAura) { m_sourceAura = sourceAura; }
     void SetNoTarget();
     void SetActivePet(int8 target);
     void UpdateHealth(int8 target, uint32 health);
     void UpdateState(int8 target, uint32 state, uint32 value);
     void UpdateAura(int8 targetPet, uint32 auraInstance, uint32 ability, int32 duration, uint32 turn);
     void UpdateStat(int8 targetPet, uint32 value);
+    void UpdateTriggeredAbility(int8 targetPet, uint32 ability);
 
     PetBattleEffectTargetStore Targets;
 
 private:
     PetBattleEffectType m_type;
     int8 m_source;
-    PetBattleEffectFlags m_flags;
+    uint32 m_flags;                                     // PetBattleEffectFlags
     uint32 m_abilityEffect;
     uint16 m_turn = 0;
     uint8  m_stackDepth = 0;
+    uint16 m_sourceAura = 0;                            // aura the effect comes from
 };
 
 
@@ -388,6 +387,7 @@ struct PetBattleRequest
 };
 
 typedef std::vector<PetBattleEffect> PetBattleEffectStore;
+typedef std::list<std::unique_ptr<BattlePetAura>> BattlePetAuraStore;
 typedef std::vector<PetBattleTeam*> PetBattleTeamStore;
 
 class PetBattle
@@ -402,14 +402,49 @@ public:
     void HandleRound();
     void Update(uint32 diff);
 
-    bool Cast(BattlePet* caster, uint32 abilityId, uint8 turn, int8 procType);
+    void UseAbility(PetBattleTeam* team, BattlePetAbilityInfo const* ability, int8 procType);
+    bool Cast(int8 caster, BattlePetAbilityInfo const* ability, uint8 turn, int8 procType, bool triggered = false, uint16 sourceAura = 0, int8 auraTarget = PET_BATTLE_OBJECT_NONE);
+    void ExecuteTurn(PetBattleCast& cast, BattlePetAbilityTurnInfo const& turn);
+    void TriggerAbility(int8 source, int8 target, uint32 abilityId, uint32 abilityEffect, uint16 sourceAura);
+    void CastDamageProcs(PetBattleCast const& cast, int8 target);
 
-    void SwapActivePet(BattlePet* battlePet);
+    bool SwapActivePet(BattlePet* battlePet, int8 source = PET_BATTLE_OBJECT_NONE, uint32 abilityEffect = 0);
     void ReplaceDeadPet(PetBattleTeam* team, BattlePet* battlePet);
-    void UpdatePetState(BattlePet* source, BattlePet* target, uint32 abilityEffect, uint32 state, int32 value, PetBattleEffectFlags flags = PET_BATTLE_EFFECT_FLAG_NONE);
-    void AddAura(BattlePet* source, BattlePet* target, uint32 ability, uint32 abilityEffect, int32 duration, PetBattleEffectFlags flags = PET_BATTLE_EFFECT_FLAG_NONE, uint8 maxAllowed = 0);
-    void Kill(BattlePet* killer, BattlePet* victim, uint32 abilityEffect, PetBattleEffectFlags flags);
-    void Catch(BattlePet* source, BattlePet* target, uint32 abilityEffect);
+    bool KillPet(int8 killer, int8 victim, uint32 abilityEffect, uint16 sourceAura);
+    void RevivePet(int8 source, int8 target, uint32 abilityEffect, uint16 sourceAura);
+    void Catch(int8 source, int8 target, uint32 abilityEffect);
+    bool LockActiveAbility(int8 target, int32 rounds);
+
+    // pets, the ground of both teams and the weather, see PetBattleObjectIndex
+    BattlePet* GetPet(int8 index) const;
+    static PetBattleTeamIndex GetTeamOfObject(int8 object);
+    int32 GetOwnState(int8 object, uint32 state) const;
+    int32 GetState(int8 object, uint32 state) const;    // a pet also has the states of its ground and the weather
+    void SetOwnState(int8 object, uint32 state, int32 value);
+
+    void AddAura(int8 caster, int8 target, uint32 abilityId, int32 duration, uint8 maxAllowed, uint32 abilityEffect, uint32 flags = PET_BATTLE_EFFECT_FLAG_NONE, uint16 sourceAura = 0);
+    void RemoveAura(BattlePetAura* aura, uint32 abilityEffect, int8 source = PET_BATTLE_OBJECT_NONE);
+    void RemoveAllAuras(int8 target, uint32 exceptAbility = 0);
+    void RemoveAurasWithState(int8 target, uint32 state, uint32 abilityEffect);
+    void RefreshAuras(int8 target, uint32 abilityId, int32 duration);
+    BattlePetAura* GetAura(int8 target, uint32 abilityId) const;
+    BattlePetAura* GetAuraById(uint32 id) const;
+    BattlePetAura* GetBlockingAura(int8 target) const;
+
+    void UpdateStats(int8 pet, uint32 abilityEffect = 0, uint16 sourceAura = 0);
+    void UpdateMaxHealth(int8 source, int8 object, uint32 abilityEffect, uint16 sourceAura);
+    void UpdateFirstTeam() { m_firstTeam = GetFirstAttackingTeam(); }
+    PetBattleTeamIndex GetFirstTeam() const { return m_firstTeam; }
+
+    // Everything that happens gets a turn, a new one starts when another pet acts. Things that are caused by a triggered ability
+    // are one level deeper than the things that caused it.
+    PetBattleEffect CreateEffect(PetBattleEffectType type, int8 source, uint32 flags = PET_BATTLE_EFFECT_FLAG_NONE, uint32 abilityEffect = 0, uint16 sourceAura = 0);
+    void EnterStack();
+    void LeaveStack();
+
+    void SendHealth(int8 source, int8 target, uint32 flags, uint32 abilityEffect, uint16 sourceAura);
+    void SendState(int8 source, int8 target, uint32 state, uint32 flags, uint32 abilityEffect, uint16 sourceAura);
+    void SendCatch(int8 source, int8 target, bool caught, uint32 abilityEffect, uint16 sourceAura);
 
     PetBattleTeamIndex GetFirstAttackingTeam();
     PetBattleTeam* GetWinningTeam() { return m_winningTeam; }
@@ -428,13 +463,17 @@ public:
     PetBattleTeam* Challenger() const { return m_teams[PET_BATTLE_TEAM_CHALLANGER]; }
     PetBattleTeam* Opponent() const { return m_teams[PET_BATTLE_TEAM_OPPONENT]; }
 
-    uint8 GetTeamIndex(uint8 globalPetId) { return globalPetId < PET_BATTLE_MAX_TEAM_PETS ? PET_BATTLE_TEAM_CHALLANGER : PET_BATTLE_TEAM_OPPONENT; }
-
-    // TODO: This is shit
     void AddEffect(PetBattleEffect const& effect) { m_effects.push_back(effect); }
 
 private:
-    void ReplaceDeadPets();
+    void ReplaceDeadPets(bool replaced = false);
+    void ProcessAuras(PetBattleTeamIndex casterTeam);
+    void CastAuraProcs(int8 procType, int8 pet, std::initializer_list<int8> objects);
+    void CastRoundEndProcs();
+    void RemoveExpiredAuras();
+    void ResetTurns();
+    void AdvanceTurn(int8 source);
+    void SendMaxHealth(int8 source, int8 pet, uint32 abilityEffect, uint16 sourceAura);
     void ContinueBattle();
     void GiveVictoryCredit(Player* player);
 
@@ -457,6 +496,28 @@ private:
     PetBattleEffectStore m_effects;                     // current round effects
     std::vector<int8> m_deadPets;                       // global indexes of the pets that died in the current round
     bool m_forfeited = false;
+    PetBattleTeamIndex m_firstTeam = PET_BATTLE_TEAM_CHALLANGER;    // acts first in the current round
+
+    BattlePetAuraStore m_auras;                         // auras of the whole battle in the order they were applied
+    uint16 m_lastAuraId = 0;
+
+    // states of the ground of both teams and the weather
+    std::array<std::array<int32, BATTLE_PET_MAX_STATES>, PET_BATTLE_OBJECT_MAX - PET_BATTLE_OBJECT_MAX_PETS> m_fieldStates = { };
+
+    // last stats the client was told
+    struct PetStats
+    {
+        uint16 Speed = 0;
+        uint16 MaxHealth = 0;
+    };
+    std::array<PetStats, PET_BATTLE_OBJECT_MAX_PETS> m_petStats;
+
+    struct TurnLevel
+    {
+        uint16 Turn = 0;
+        int8 Source = PET_BATTLE_OBJECT_NONE;
+    };
+    std::vector<TurnLevel> m_turnLevels;                // the last one is the current level
 
     BattlePet* m_cagedPet = nullptr;
     PetBattleTeam* m_winningTeam = nullptr;

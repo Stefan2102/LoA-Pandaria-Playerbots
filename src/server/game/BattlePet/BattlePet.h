@@ -23,6 +23,7 @@
 #include "BattlePetAura.h"
 
 class Player;
+class PetBattle;
 
 enum
 {
@@ -41,6 +42,9 @@ enum
 enum BattlePetStates
 {
     BATTLE_PET_STATE_IS_DEAD                            = 1,
+    BATTLE_PET_STATE_MAX_HEALTH_BONUS                   = 2,
+    BATTLE_PET_STATE_START_HEALTH                       = 3,
+    BATTLE_PET_STATE_START_LEVEL                        = 17,
     BATTLE_PET_STATE_STAT_POWER                         = 18,
     BATTLE_PET_STATE_STAT_STAMINA                       = 19,
     BATTLE_PET_STATE_STAT_SPEED                         = 20,
@@ -78,191 +82,50 @@ enum BattlePetStates
     BATTLE_PET_STATE_MOD_HEALING_TAKEN_PCT              = 66,
     BATTLE_PET_STATE_MECHANIC_INVISIBLE                 = 67,
     BATTLE_PET_STATE_UNKILLABLE                         = 68,
+    BATTLE_PET_STATE_IS_OBJECT                          = 69,
+    BATTLE_PET_STATE_ADD_FLAT_DAMAGE_TAKEN              = 71,
+    BATTLE_PET_STATE_ADD_FLAT_DAMAGE_DEALT              = 72,
     BATTLE_PET_STATE_STAT_DODGE                         = 73,
+    BATTLE_PET_STATE_BLOCKED_ATTACKS                    = 74,
+    BATTLE_PET_STATE_BLOCKING_ABILITY                   = 75,
     BATTLE_PET_STATE_MECHANIC_BLEEDING                  = 77,
     BATTLE_PET_STATE_MECHANIC_BLIND                     = 82,
+    BATTLE_PET_STATE_MOD_PET_TYPE_DAMAGE_DEALT_PCT      = 87,
+    BATTLE_PET_STATE_MOD_PET_TYPE_DAMAGE_TAKEN_PCT      = 88,
     BATTLE_PET_STATE_MOD_PET_TYPE_ID                    = 89,
     BATTLE_PET_STATE_INTERNAL_CAPTURE_BOOST             = 90,
+    BATTLE_PET_STATE_INTERNAL_EFFECT_SUCCEEDED          = 91,
     BATTLE_PET_STATE_SWAP_IN_LOCK                       = 98,
+    BATTLE_PET_STATE_MAX_HEALTH_PCT                     = 99,
+    BATTLE_PET_STATE_HAS_CORPSE                         = 120,    // until another pet consumes it
+    BATTLE_PET_STATE_BLOCKS_OWN_ATTACKS                 = 123,
     BATTLE_PET_STATE_CONDITION_DID_DAMAGE_THIS_ROUND    = 127,
     BATTLE_PET_STATE_MECHANIC_BOMB                      = 136,
+    BATTLE_PET_STATE_LAST_HEALTH_BEFORE_DEATH           = 145,
     BATTLE_PET_STATE_RESILITANT                         = 149,
 
-    BATTLE_PET_MAX_STATES                               = 163,
+    BATTLE_PET_MAX_STATES                               = 177,
 };
 
-enum BattlePetStateModifyTypes
+// states that stop a pet from acting or leaving, some pets are immune to them
+inline bool IsBattlePetControlState(uint32 state)
 {
-    BATTLE_PET_STATE_MODIFY_TYPE_NONE   = 0,
-    BATTLE_PET_STATE_MODIFY_TYPE_BOOL   = 1, // state value can only be 0 or 1
-    BATTLE_PET_STATE_MODIFY_TYPE_INT    = 2, // state value can be any int value
-};
+    return state == BATTLE_PET_STATE_MECHANIC_STUNNED || state == BATTLE_PET_STATE_TURN_LOCK || state == BATTLE_PET_STATE_MECHANIC_WEBBED;
+}
 
-static uint8 BattlePetStateModifyType[BATTLE_PET_MAX_STATES] =
+// abilities that are cast or applied by the battle itself
+enum BattlePetInternalAbilities
 {
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State001  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State002  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State003  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State004  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State017  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State018  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State019  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State020  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State021  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State022  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State023  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State024  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State025  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State026  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State027  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State028  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State029  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State030  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State031  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State032  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State033  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State034  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State035  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State036  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State040  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State041  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State042  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State043  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State044  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State045  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State046  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State047  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State048  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State049  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State050  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State051  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State052  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State053  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State054  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State055  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State056  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State057  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State058  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State059  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State060  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State061  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State062  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State063  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State064  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State065  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State066  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State067  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State068  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State069  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State070  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State071  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State072  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State073  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State074  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State075  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State077  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State078  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State082  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State084  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State085  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State087  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State088  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State089  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State090  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State091  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State093  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State098  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State099  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State100  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State101  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State102  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State103  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State104  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State105  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State106  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State107  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State108  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State113  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State114  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State117  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State118  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State119  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State120  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State121  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*  State122  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State123  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State124  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State126  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State127  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State128  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State129  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State136  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State141  */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State144  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*  State145  */ BATTLE_PET_STATE_MODIFY_TYPE_INT,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State149  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State153  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State158  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*   UNUSED   */ BATTLE_PET_STATE_MODIFY_TYPE_NONE,
-    /*  State162  */ BATTLE_PET_STATE_MODIFY_TYPE_BOOL,
+    BATTLE_PET_ABILITY_BEAST                            = 237,
+    BATTLE_PET_ABILITY_FLYING                           = 239,
+    BATTLE_PET_ABILITY_ELEMENTAL                        = 241,
+    BATTLE_PET_ABILITY_UNDEAD                           = 242,
+    BATTLE_PET_ABILITY_DRAGONKIN                        = 245,
+    BATTLE_PET_ABILITY_INITIALISE                       = 291,
+    BATTLE_PET_ABILITY_FAILSAFE                         = 723,
+    BATTLE_PET_ABILITY_DAMNED                           = 724,
+    BATTLE_PET_ABILITY_RECOVERY                         = 726,
+    BATTLE_PET_ABILITY_ELITE                            = 956
 };
 
 enum BattlePetFamily
@@ -297,13 +160,9 @@ enum PetBattleTeamIndex
 struct BattlePetAbility
 {
     uint32 AbilityId;
-    bool OnCooldown;
-    uint16 Cooldown;
+    int16 Cooldown;                                     // rounds until it can be used again, -1 if the client knows that there is none
     uint16 Lockdown;                                    // NYI
 };
-
-typedef std::list<std::unique_ptr<BattlePetAura>> BattlePetAuraStore;
-typedef std::vector<uint32> BattlePetStateStore;
 
 class BattlePet
 {
@@ -335,7 +194,7 @@ public:
     uint8 GetLevel() const { return m_level; }
     uint16 GetXp() const { return m_xp; }
     uint16 GetCurrentHealth() const { return m_curHealth; }
-    uint16 GetMaxHealth() const { return m_maxHealth; }
+    uint16 GetMaxHealth() const;
     uint16 GetPower() const;
     uint16 GetSpeed() const;
     uint8 GetQuality() const { return m_quality; }
@@ -362,26 +221,21 @@ public:
 
     void InitialiseAbilities(bool wild = false);
 
-    void SetBattleInfo(PetBattleTeamIndex teamIndex, int8 globalPetId);
+    void SetBattleInfo(PetBattle* petBattle, PetBattleTeamIndex teamIndex, int8 globalPetId);
+    void LeaveBattle();
 
     int8 GetGlobalIndex() { return m_globalIndex; }
     PetBattleTeamIndex GetTeamIndex() { return m_teamIndex; }
     uint16 GetOldLevel() { return m_oldLevel; }
-    BattlePetAura* GetAura(uint32 abilityId);
 
     void CalculateStats(bool currentHealth = false);
     bool IsMainStatState(uint32 state) { return state == BATTLE_PET_STATE_STAT_POWER || state == BATTLE_PET_STATE_STAT_STAMINA || state == BATTLE_PET_STATE_STAT_SPEED; }
 
-    bool IsAlive() { return States[BATTLE_PET_STATE_IS_DEAD] == 0; }
-    bool CanAttack() { return !States[BATTLE_PET_STATE_TURN_LOCK] && !States[BATTLE_PET_STATE_MECHANIC_STUNNED] && !States[BATTLE_PET_STATE_MECHANIC_WEBBED]; }
-    bool IsTargetable() { return States[BATTLE_PET_STATE_UNTARGETABLE] == 0; }
-
-    void ResetMechanicStates();
+    bool IsAlive() const { return States[BATTLE_PET_STATE_IS_DEAD] == 0; }
+    bool CanAct() const { return !States[BATTLE_PET_STATE_TURN_LOCK] && !States[BATTLE_PET_STATE_MECHANIC_STUNNED]; }
 
     typedef std::unique_ptr<BattlePetAbility> Ability;
     std::array<Ability, BATTLE_PET_MAX_ABILITIES> Abilities;
-
-    BattlePetAuraStore Auras;
 
     std::array<int32, BATTLE_PET_MAX_STATES> States;
 
@@ -405,6 +259,7 @@ private:
     uint16 m_flags;
     uint8  m_dbState;
 
+    PetBattle* m_petBattle = nullptr;                               // only set during a battle
     int8  m_globalIndex = 0;
     PetBattleTeamIndex m_teamIndex = PET_BATTLE_TEAM_CHALLANGER;
 
