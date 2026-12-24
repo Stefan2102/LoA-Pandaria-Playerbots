@@ -15661,6 +15661,7 @@ void Player::PrepareGossipMenu(WorldObject* source, uint32 menuId /*= 0*/, bool 
                 case GOSSIP_OPTION_PETITIONER:
                 case GOSSIP_OPTION_TABARDDESIGNER:
                 case GOSSIP_OPTION_AUCTIONEER:
+                case GOSSIP_OPTION_HEAL_BATTLE_PETS:
                     break;                                  // no checks
                 case GOSSIP_OPTION_OUTDOORPVP:
                     if (!sOutdoorPvPMgr->CanTalkTo(this, creature, itr->second))
@@ -15868,6 +15869,10 @@ void Player::OnGossipSelect(WorldObject* source, uint32 gossipListId, uint32 men
             break;
         case GOSSIP_OPTION_BANKER:
             GetSession()->SendShowBank(guid);
+            break;
+        case GOSSIP_OPTION_HEAL_BATTLE_PETS:
+            PlayerTalkClass->SendCloseGossip();
+            CastSpell(this, SPELL_HEAL_AND_REVIVE_BATTLE_PETS, true);
             break;
         case GOSSIP_OPTION_PETITIONER:
             PlayerTalkClass->SendCloseGossip();

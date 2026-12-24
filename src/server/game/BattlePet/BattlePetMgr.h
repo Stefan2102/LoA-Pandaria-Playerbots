@@ -85,7 +85,8 @@ enum BattlePetSpells
 {
     SPELL_BATTLE_PET_TRAINING_PASSIVE           = 119467,
     SPELL_TRACK_PETS                            = 122026,
-    SPELL_REVIVE_BATTLE_PETS                    = 125439
+    SPELL_REVIVE_BATTLE_PETS                    = 125439,
+    SPELL_HEAL_AND_REVIVE_BATTLE_PETS           = 125801,   // cast at stable masters, gives credit for the quests about healing
 };
 
 class BattlePetMgr
