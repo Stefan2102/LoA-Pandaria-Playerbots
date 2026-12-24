@@ -534,6 +534,8 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
                     for (auto&& pet : Opponent()->BattlePets)
                         familyMask |= (1 << pet->GetFamilty());
                 player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_WIN_PET_BATTLE, 1, familyMask, 0, player);
+                // "Learning the Ropes" (31308 and the other variants) counts a won pet battle as this credit
+                player->KilledMonsterCredit(65355);
             }
             else
                 player->ResetCriterias(CRITERIA_RESET_TYPE_LOSE_PET_BATTLE, 0);

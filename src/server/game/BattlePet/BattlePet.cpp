@@ -294,6 +294,10 @@ void BattlePet::SetLevel(uint8 level)
     }
 
     GetOwner()->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_REACH_BATTLE_PET_LEVEL, level, uint32(1 << GetFamilty()));
+
+    // "Level Up!" (31785 and the other variants) counts a pet of level 3 or higher as this credit
+    if (m_level >= 3)
+        GetOwner()->KilledMonsterCredit(65876);
 }
 
 uint16 BattlePet::GetSpeed() const
