@@ -101,7 +101,8 @@ enum ConditionTypes
     CONDITION_REPUTATION_VALUE         = 107,                  // faction_id       rep_value      0                  true if reputation value more or equal than rep_value
     CONDITION_PHASEID                  = 108,                  // phaseid          0              0                  true if object is in phaseid
     CONDITION_WORLD_MAP_SWAP           = 109,                  // worldMapSwamp    0              0                  ture if object is in worldMapSwamp
-    CONDITION_project_MAX              = 110,                  // MAX
+    CONDITION_BATTLE_PET_LEVEL         = 110,                  // level            0              0                  true if player has a battle pet of this level or higher
+    CONDITION_project_MAX              = 111,                  // MAX
     CONDITION_MAX
 };
 

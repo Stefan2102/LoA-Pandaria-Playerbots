@@ -84,6 +84,7 @@ public:
     Player* GetOwner() const { return m_owner; }
     BattlePet* GetBattlePet(uint64 id) const;
     uint8 GetBattlePetCount(uint16 speciesId) const;
+    bool HasBattlePetWithLevel(uint8 level) const;
     uint8 GetLoadoutSlotForBattlePet(uint64 id);
 
     uint64 GetCurrentSummonId() const { return m_summonedBattlePetId; }

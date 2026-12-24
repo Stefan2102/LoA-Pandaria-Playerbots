@@ -17,6 +17,7 @@
 
 #include "ConditionMgr.h"
 #include "AchievementMgr.h"
+#include "BattlePetMgr.h"
 #include "GameEventMgr.h"
 #include "InstanceScript.h"
 #include "ObjectMgr.h"
@@ -604,6 +605,12 @@ bool Condition::Meets(ConditionSourceInfo& sourceInfo) const
             }
             break;
         }
+        case CONDITION_BATTLE_PET_LEVEL:
+        {
+            if (Player* player = object->ToPlayer())
+                condMeets = player->GetBattlePetMgr().HasBattlePetWithLevel(ConditionValue1);
+            break;
+        }
         case CONDITION_PHASEID:
         {
             condMeets = object->IsPhased(ConditionValue1);
@@ -838,6 +845,7 @@ uint32 Condition::GetSearcherTypeMaskForCondition() const
             mask |= GRID_MAP_TYPE_MASK_PLAYER;
             break;
         case CONDITION_REPUTATION_VALUE:
+        case CONDITION_BATTLE_PET_LEVEL:
             mask |= GRID_MAP_TYPE_MASK_PLAYER;
             break;
         default:
@@ -2157,6 +2165,15 @@ bool ConditionMgr::isConditionTypeValid(Condition* cond) const
             break;
         }
         case CONDITION_REPUTATION_RANK:
+        case CONDITION_BATTLE_PET_LEVEL:
+        {
+            if (!cond->ConditionValue1 || cond->ConditionValue1 > BATTLE_PET_MAX_LEVEL)
+            {
+                TC_LOG_ERROR("sql.sql", "Battle pet level condition has invalid level (%u), skipped", cond->ConditionValue1);
+                return false;
+            }
+            break;
+        }
         case CONDITION_REPUTATION_VALUE:
         {
             FactionEntry const* factionEntry = sFactionStore.LookupEntry(cond->ConditionValue1);

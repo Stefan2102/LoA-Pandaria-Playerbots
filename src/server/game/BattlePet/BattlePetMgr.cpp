@@ -273,6 +273,15 @@ uint8 BattlePetMgr::GetBattlePetCount(uint16 speciesId) const
     return counter;
 }
 
+bool BattlePetMgr::HasBattlePetWithLevel(uint8 level) const
+{
+    for (auto&& itr : BattlePets)
+        if (itr->GetDbState() != BATTLE_PET_DB_STATE_DELETE && itr->GetLevel() >= level)
+            return true;
+
+    return false;
+}
+
 void BattlePetMgr::UnSummonCurrentBattlePet(bool temporary)
 {
     if (!m_summonGuid)
