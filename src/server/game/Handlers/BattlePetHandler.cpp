@@ -115,6 +115,14 @@ void WorldSession::HandleBattlePetDelete(WorldPacket& recvData)
         return;
     }
 
+    // the battle still uses its pets
+    if (sPetBattleSystem->GetPlayerPetBattle(GetPlayer()->GetGUID()))
+    {
+        TC_LOG_DEBUG("network", "CMSG_BATTLE_PET_DELETE - Player %u tryed to release Battle Pet %lu during a pet battle!",
+            GetPlayer()->GetGUID().GetCounter(), (uint64)petEntry);
+        return;
+    }
+
     // This is shit. I can't reverse it in the client code for now, so just trust to the client
     /*
     if (!HasBattlePetSpeciesFlag(battlePet->GetSpecies(), BATTLE_PET_FLAG_RELEASABLE))
@@ -319,6 +327,13 @@ void WorldSession::HandleBattlePetSetBattleSlot(WorldPacket& recvData)
     {
         TC_LOG_DEBUG("network", "CMSG_BATTLE_PET_SET_BATTLE_SLOT - Player %u tryed to add Battle Pet %lu to loadout which it doesn't own!",
             GetPlayer()->GetGUID().GetCounter(), (uint64)petEntry);
+        return;
+    }
+
+    if (sPetBattleSystem->GetPlayerPetBattle(GetPlayer()->GetGUID()))
+    {
+        TC_LOG_DEBUG("network", "CMSG_BATTLE_PET_SET_BATTLE_SLOT - Player %u tryed to change slot %u during a pet battle!",
+            GetPlayer()->GetGUID().GetCounter(), slot);
         return;
     }
 
@@ -531,7 +546,9 @@ void WorldSession::HandleBattlePetLearn(WorldPacket& recvData)
         return;
 
     GetPlayer()->GetBattlePetMgr().Create(species);
-    GetPlayer()->DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
+
+    uint32 count = 1;
+    GetPlayer()->DestroyItemCount(item, count, true);
 }
 
 void WorldSession::HandlePetBattleInput(WorldPacket& recvData)

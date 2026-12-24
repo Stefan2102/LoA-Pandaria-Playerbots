@@ -27,6 +27,7 @@
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "AchievementMgr.h"
+#include "PetBattle.h"
 
 BattlePetMgr::~BattlePetMgr()
 {
@@ -489,6 +490,10 @@ void BattlePetMgr::Delete(BattlePet* battlePet)
         SendBattlePetSlotUpdate(srcSlot, false);
     }
 
+    // the companion standing next to the player is this pet
+    if (GetCurrentSummonId() == battlePet->GetId())
+        UnSummonCurrentBattlePet(false);
+
     battlePet->SetDbState(BATTLE_PET_DB_STATE_DELETE);
 
     // alert client of deleted pet
@@ -505,6 +510,24 @@ void BattlePetMgr::CageBattlePet(ObjectGuid guid)
     {
         TC_LOG_DEBUG("network", "WorldSession::CageBattlePet - Player %u tryed to cage battle pet companion " UI64FMTD " which it doesn't own!",
             m_owner->GetGUID().GetCounter(), (uint64)guid);
+        return;
+    }
+
+    // the client doesn't offer the cage in these cases
+    char const* error = nullptr;
+    if (sPetBattleSystem->GetPlayerPetBattle(m_owner->GetGUID()))
+        error = "during a pet battle";
+    else if (GetLoadoutSlotForBattlePet(battlePet->GetId()) != BATTLE_PET_LOADOUT_SLOT_NONE)
+        error = "which is in a battle slot";
+    else if (HasBattlePetSpeciesFlag(battlePet->GetSpecies(), BATTLE_PET_FLAG_NOT_CAGEABLE))
+        error = "which can't be caged";
+    else if (battlePet->GetCurrentHealth() < battlePet->GetMaxHealth())
+        error = "which is hurt";
+
+    if (error)
+    {
+        TC_LOG_DEBUG("network", "WorldSession::CageBattlePet - Player %u tryed to cage battle pet companion " UI64FMTD " (species %u) %s!",
+            m_owner->GetGUID().GetCounter(), (uint64)guid, battlePet->GetSpecies(), error);
         return;
     }
 
