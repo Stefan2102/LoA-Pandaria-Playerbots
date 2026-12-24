@@ -23,6 +23,9 @@
 #include "Containers.h"
 #include "DB2Enums.h"
 #include "Map.h"
+#include "MapManager.h"
+#include "MotionMaster.h"
+#include "MoveSpline.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -53,8 +56,8 @@ void PetBattleTeam::AddPlayer(Player* player)
         BattlePets.push_back(battlePet);
     }
 
-    if (m_petBattle->GetType() == PET_BATTLE_TYPE_PVE)
-        m_activePet = GetPet(0);
+    // the player confirms it or chooses another one before the battle begins
+    m_activePet = GetPet(0);
 }
 
 void PetBattleTeam::AddWildBattlePet(Creature* creature)
@@ -399,7 +402,7 @@ BattlePet* PetBattleTeam::GetPet(uint32 index)
 // -------------------------------------------------------------------------------
 
 PetBattle::PetBattle(uint32 battleId, PetBattleRequest const& request)
-    : m_battleId(battleId), m_type(request.Type)
+    : m_battleId(battleId), m_type(request.Type), m_request(request)
 {
     // FIXME
     auto challengerTeam = new PetBattleTeam(this, PET_BATTLE_TEAM_CHALLANGER);
@@ -443,7 +446,13 @@ PetBattle::PetBattle(uint32 battleId, PetBattleRequest const& request)
     m_effects.clear();
     ResetTurns();
 
-    SendFinalizeLocation(request);
+    // only valid at this point
+    m_request.Challenger = nullptr;
+    m_request.Opponent = nullptr;
+
+    for (auto&& team : m_teams)
+        if (Player* player = team->GetOwner())
+            SendFinalizeLocation(player);
 }
 
 PetBattle::~PetBattle()
@@ -453,8 +462,64 @@ PetBattle::~PetBattle()
         delete m_teams[i];
 }
 
+// Players walk to their place before a duel. Returns true once all of them are there.
+bool PetBattle::PlacePlayers()
+{
+    if (GetType() == PET_BATTLE_TYPE_PVE)
+        return true;
+
+    bool placed = true;
+    for (auto&& team : m_teams)
+    {
+        if (team->IsPlaced())
+            continue;
+
+        Player* player = team->GetOwner();
+        if (!player->movespline->Finalized() && m_timer < PET_BATTLE_MAX_WALK_TIME)
+        {
+            placed = false;
+            continue;
+        }
+
+        uint8 enemyTeam = !team->GetTeamIndex();
+        sPetBattleSystem->PreparePlayer(player, m_teams[enemyTeam]->GetOwner(), m_request.TeamPositions[enemyTeam]);
+        team->SetPlaced();
+    }
+
+    return placed;
+}
+
+// ends a battle between players that hasn't been shown to them yet
+void PetBattle::CancelBattle()
+{
+    m_auras.clear();
+    for (auto&& fieldStates : m_fieldStates)
+        fieldStates.fill(0);
+
+    for (auto&& team : m_teams)
+    {
+        for (auto&& battlePet : team->BattlePets)
+            battlePet->LeaveBattle();
+
+        Player* player = team->GetOwner();
+        ReleasePlayer(player);
+        player->GetSession()->SendPetBattleRequestFailed(PET_BATTLE_REQUEST_FAILED);
+    }
+
+    m_state = PetBattleState::Finished;
+}
+
+// the player can move and fight again
+void PetBattle::ReleasePlayer(Player* player)
+{
+    player->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_NPC);
+    player->SetControlled(false, UNIT_STATE_ROOT);
+}
+
 void PetBattle::StartBattle()
 {
+    m_timer = 0;
+
     // both front pets take their positions
     for (auto team : { Opponent(), Challenger() })
     {
@@ -485,6 +550,7 @@ void PetBattle::StartBattle()
 void PetBattle::ContinueBattle()
 {
     m_state = PetBattleState::InProgress;
+    m_timer = 0;
 
     for (auto&& team : m_teams)
         team->ChooseComputerMove();
@@ -510,6 +576,12 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
     // a finished battle still exists until the next update of the battle system
     if (m_state == PetBattleState::Finished)
         return;
+
+    if (!m_started && GetType() != PET_BATTLE_TYPE_PVE)
+    {
+        CancelBattle();
+        return;
+    }
 
     m_forfeited = forfeit;
 
@@ -562,8 +634,7 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
             else
                 player->ResetCriterias(CRITERIA_RESET_TYPE_LOSE_PET_BATTLE, 0);
 
-            player->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_NPC);
-            player->SetControlled(false, UNIT_STATE_ROOT);
+            ReleasePlayer(player);
 
             // the companion was sent away for the battle
             if (player->IsInWorld() && !player->GetSession()->PlayerLogout())
@@ -645,11 +716,14 @@ void PetBattle::SaveCagedPet(Player* player)
     player->KilledMonsterCredit(65356);
 }
 
-// quest credit for winning a battle that wasn't against another player
+// quest credit for winning a battle
 void PetBattle::GiveVictoryCredit(Player* player)
 {
     if (GetType() != PET_BATTLE_TYPE_PVE)
+    {
+        player->QuestObjectiveSatisfy(0, 1, QUEST_OBJECTIVE_WINPVPPETBATTLES);
         return;
+    }
 
     for (auto&& battlePet : Opponent()->BattlePets)
         player->QuestObjectiveSatisfy(battlePet->GetSpecies(), 1, QUEST_OBJECTIVE_DEFEATBATTLEPET);
@@ -664,6 +738,7 @@ void PetBattle::GiveVictoryCredit(Player* player)
 void PetBattle::HandleRound()
 {
     m_round++;
+    m_timer = 0;
     ResetTurns();
 
     for (auto&& team : m_teams)
@@ -843,12 +918,64 @@ void PetBattle::ReplaceDeadPet(PetBattleTeam* team, BattlePet* battlePet)
     ReplaceDeadPets();
 }
 
+uint16 PetBattle::GetRemainingRoundTime() const
+{
+    if (GetType() == PET_BATTLE_TYPE_PVE || m_timer >= PET_BATTLE_PVP_ROUND_TIME)
+        return 0;
+
+    return (PET_BATTLE_PVP_ROUND_TIME - m_timer) / IN_MILLISECONDS;
+}
+
+// nobody has to wait forever for another player, the battle goes on without a decision
+void PetBattle::HandleRoundTimeout()
+{
+    // the last replacement already starts the next round
+    PetBattleState const state = m_state;
+    for (auto&& team : m_teams)
+    {
+        switch (state)
+        {
+            case PetBattleState::WaitingForFrontPets:
+                if (!team->IsReady())
+                    team->SelectFrontPet(team->GetActivePet());
+                break;
+            case PetBattleState::InProgress:
+                if (!team->IsReady())
+                    team->SetPendingMove(PET_BATTLE_MOVE_TYPE_SWAP_OR_PASS, 0, nullptr);
+                break;
+            case PetBattleState::WaitingForReplacements:
+            {
+                if (team->GetActivePet()->IsAlive())
+                    break;
+
+                BattlePetStore avaliablePets;
+                team->GetAvaliablePets(avaliablePets);
+                if (!avaliablePets.empty())
+                    ReplaceDeadPet(team, avaliablePets.front());
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
 void PetBattle::Update(uint32 diff)
 {
+    m_timer += diff;
+
+    if (m_started && GetType() != PET_BATTLE_TYPE_PVE && m_timer >= PET_BATTLE_PVP_ROUND_TIME)
+        HandleRoundTimeout();
+
     switch (m_state)
     {
         // Immediatley after battle creation. We must init teams and wait while client chose (or confirm) the front pet
         case PetBattleState::Created:
+            if (!PlacePlayers())
+                break;
+
+            m_started = true;
+            m_timer = 0;
             for (auto&& team : m_teams)
                 if (Player* player = team->GetOwner())
                     SendInitialUpdate(player);
@@ -862,7 +989,6 @@ void PetBattle::Update(uint32 diff)
                 StartBattle();
             break;
         case PetBattleState::InProgress:
-            // TODO: Turn timer for pvp
             if (Challenger()->IsReady() && Opponent()->IsReady())
                 HandleRound();
             break;
@@ -1471,8 +1597,10 @@ PetBattleTeam* PetBattle::GetTeam(PetBattleTeamIndex team) const
     return m_teams[team];
 }
 
-void PetBattle::SendFinalizeLocation(PetBattleRequest const& request)
+void PetBattle::SendFinalizeLocation(Player* player)
 {
+    PetBattleRequest const& request = m_request;
+
     WorldPacket data(SMSG_PET_BATTLE_FINALIZE_LOCATION, 100);
     data << request.BattleOrigin.x << request.BattleOrigin.y;
     for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
@@ -1487,8 +1615,7 @@ void PetBattle::SendFinalizeLocation(PetBattleRequest const& request)
     if (request.BattleFacing)
         data << float(request.BattleFacing);
 
-    // TODO: PvP
-    request.Challenger->SendDirectMessage(&data);
+    player->SendDirectMessage(&data);
 }
 
 void PetBattle::SendInitialUpdate(Player * player)
@@ -1522,7 +1649,7 @@ void PetBattle::SendInitialUpdate(Player * player)
 
     for (auto&& team : m_teams)
     {
-        bool hasRoundTimeSec = false;
+        bool hasRoundTimeSec = GetType() != PET_BATTLE_TYPE_PVE;
         bool hasFrontPet = team->GetActivePet() != nullptr;
         bool trapStatus = true;
 
@@ -1603,7 +1730,7 @@ void PetBattle::SendInitialUpdate(Player * player)
     {
         ObjectGuid characterGuid = getCharacterGuid(team);
 
-        bool hasRoundTimeSec = false;
+        bool hasRoundTimeSec = GetType() != PET_BATTLE_TYPE_PVE;
         bool hasFrontPet = team->GetActivePet() != nullptr;
         bool trapStatus = true;
 
@@ -1665,10 +1792,14 @@ void PetBattle::SendInitialUpdate(Player * player)
         if (hasFrontPet)
             data << uint8(team->ConvertToLocalIndex(team->GetActivePet()->GetGlobalIndex()));
 
-        data << uint8(6);
+        // wild battle pets and trainers fight against the first living pet, against other players the first pet can be chosen
+        if (GetType() == PET_BATTLE_TYPE_PVE || team->BattlePets.size() < 2)
+            data << uint8(PET_BATTLE_TEAM_INPUT_FLAG_LOCK_ABILITY_2 | PET_BATTLE_TEAM_INPUT_FLAG_LOCK_PET_SWAP);
+        else
+            data << uint8(PET_BATTLE_TEAM_INPUT_FLAG_SELECT_NEW_PET);
 
         if (hasRoundTimeSec)
-            data << uint16(0);
+            data << uint16(GetRemainingRoundTime());
 
         data.WriteByteSeq(characterGuid[3]);
         data.WriteByteSeq(characterGuid[2]);
@@ -1693,12 +1824,12 @@ void PetBattle::SendInitialUpdate(Player * player)
         data << uint32(Opponent()->GetTrainerDisplayId());
 
     if (hasPvPMaxRoundTime)
-        data << uint16(30);
+        data << uint16(PET_BATTLE_PVP_ROUND_TIME / IN_MILLISECONDS);
 
     data << uint32(GetRound());
 
     if (hasWatingForFrontPetsMaxSecs)
-        data << uint16(30);
+        data << uint16(PET_BATTLE_PVP_ROUND_TIME / IN_MILLISECONDS);
 
     if (hasCreatureId)
         data << uint32(Opponent()->GetTrainerEntry());
@@ -1712,7 +1843,7 @@ void PetBattle::SendFirstRound(Player* player)
     WorldPacket data(SMSG_PET_BATTLE_FIRST_ROUND, 100);
     for (auto&& team : m_teams)
     {
-        data << uint16(0);
+        data << uint16(GetRemainingRoundTime());    // RoundTimeSecs
         data << uint8(team->GetTrapStatus());
         data << uint8(team->GetInputStatusFlags());
     }
@@ -1783,7 +1914,7 @@ void PetBattle::SendRoundResult(Player* player)
     {
         data << uint8(team->GetTrapStatus());
         data << uint8(team->GetInputStatusFlags());
-        data << uint16(0);                          // RoundTimeSecs
+        data << uint16(GetRemainingRoundTime());    // RoundTimeSecs
     }
 
     data << uint32(GetRound());
@@ -2090,7 +2221,7 @@ void PetBattleSystem::Update(uint32 diff)
         for (auto&& petBattleSet : m_petBattles)
         {
             auto petBattle = petBattleSet.second;
-            petBattle->Update(diff + m_updatePetBattlesTimer);
+            petBattle->Update(m_updatePetBattlesTimer);
             if (petBattle->GetState() == PetBattleState::Finished)
                 m_petBattlesToRemove.insert(petBattle);
         }
@@ -2101,6 +2232,8 @@ void PetBattleSystem::Update(uint32 diff)
             Remove(petBattleToRemove);
 
         m_petBattlesToRemove.clear();
+
+        RemoveExpiredDuelRequests();
     }
 }
 
@@ -2125,9 +2258,9 @@ PetBattleRequestReason PetBattleSystem::CheckPlayer(Player* player)
     return PET_BATTLE_REQUEST_OK;
 }
 
-PetBattleRequestReason PetBattleSystem::CheckLocationAndPets(Player* player, PetBattleRequest& request)
+// makes sure there is enough room for the pet battle
+PetBattleRequestReason PetBattleSystem::CheckLocation(Player* player, PetBattleRequest& request)
 {
-    // make sure there is enough room for the pet battle
     for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
     {
         G3D::Vector3& pos = request.TeamPositions[i];
@@ -2136,7 +2269,12 @@ PetBattleRequestReason PetBattleSystem::CheckLocationAndPets(Player* player, Pet
             return PET_BATTLE_REQUEST_GROUND_NOT_ENOUGHT_SMOOTH;
     }
 
-    // player needs at least one living battle pet in the loadout slots
+    return PET_BATTLE_REQUEST_OK;
+}
+
+// player needs at least one living battle pet in the loadout slots
+PetBattleRequestReason PetBattleSystem::CheckPets(Player* player)
+{
     auto &battlePetMgr = player->GetBattlePetMgr();
 
     bool hasPet = false;
@@ -2158,10 +2296,14 @@ PetBattleRequestReason PetBattleSystem::CheckLocationAndPets(Player* player, Pet
     return hasPet ? PET_BATTLE_REQUEST_PET_ALL_DEAD : PET_BATTLE_REQUEST_NEED_AT_LEAST_1_PET_IN_SLOT;
 }
 
-void PetBattleSystem::PreparePlayer(Player* player, Creature* opponent, PetBattleRequest const& request)
+PetBattleRequestReason PetBattleSystem::CheckLocationAndPets(Player* player, PetBattleRequest& request)
 {
-    G3D::Vector3 const& opponentPosition = request.TeamPositions[PET_BATTLE_TEAM_OPPONENT];
+    PetBattleRequestReason result = CheckLocation(player, request);
+    return result == PET_BATTLE_REQUEST_OK ? CheckPets(player) : result;
+}
 
+void PetBattleSystem::PreparePlayer(Player* player, Unit* opponent, G3D::Vector3 const& opponentPosition)
+{
     player->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_NPC);
     player->SetTarget(opponent->GetGUID());
     player->SetFacingTo(player->GetAngle(opponentPosition.x, opponentPosition.y));
@@ -2202,7 +2344,7 @@ void PetBattleSystem::StartWildBattle(Player* player, PetBattleRequest& request)
     if (result != PET_BATTLE_REQUEST_OK)
         return fail(result);
 
-    PreparePlayer(player, wildBattlePet, request);
+    PreparePlayer(player, wildBattlePet, request.TeamPositions[PET_BATTLE_TEAM_OPPONENT]);
 
     // the creature disappears from the world during the battle
     sBattlePetSpawnMgr->EnteredBattle(wildBattlePet);
@@ -2277,7 +2419,7 @@ void PetBattleSystem::StartTrainerBattle(Player* player, Creature* trainer)
     if (result != PET_BATTLE_REQUEST_OK)
         return fail(result);
 
-    PreparePlayer(player, trainer, request);
+    PreparePlayer(player, trainer, request.TeamPositions[PET_BATTLE_TEAM_OPPONENT]);
 
     request.Type = PET_BATTLE_TYPE_PVE;
     request.TrainerBattle = true;
@@ -2285,6 +2427,194 @@ void PetBattleSystem::StartTrainerBattle(Player* player, Creature* trainer)
     request.Opponent = trainer;
 
     Create(request);
+}
+
+// -------------------------------------------------------------------------------
+
+PetBattleRequestReason PetBattleSystem::CheckDuelOpponent(Player* challenger, Player* opponent)
+{
+    PetBattleRequestReason result = CheckPlayer(opponent);
+    if (result != PET_BATTLE_REQUEST_OK)
+        return result;
+
+    if (!challenger->IsWithinDistInMap(opponent, PET_BATTLE_DUEL_DISTANCE))
+        return PET_BATTLE_REQUEST_TOO_FAR;
+
+    if (!challenger->IsWithinLOSInMap(opponent))
+        return PET_BATTLE_REQUEST_AREA_NOT_CLEAR;
+
+    return PET_BATTLE_REQUEST_OK;
+}
+
+// a player challenges another one, the battle starts when the challenge is accepted
+void PetBattleSystem::RequestDuel(Player* challenger, PetBattleRequest& request)
+{
+    auto fail = [challenger](uint32 reason)
+    {
+        TC_LOG_DEBUG("battlepets", "PetBattleSystem::RequestDuel: %s (%u) can't challenge another player, reason %u",
+            challenger->GetName().c_str(), challenger->GetGUID().GetCounter(), reason);
+        challenger->GetSession()->SendPetBattleRequestFailed(reason);
+    };
+
+    // a new challenge replaces the last one
+    auto oldRequest = m_duelRequests.find(challenger->GetGUID());
+    if (oldRequest != m_duelRequests.end())
+        RemoveDuelRequest(oldRequest);
+
+    PetBattleRequestReason result = CheckPlayer(challenger);
+    if (result != PET_BATTLE_REQUEST_OK)
+        return fail(result);
+
+    Player* opponent = ObjectAccessor::GetPlayer(*challenger, request.OpponentGuid);
+    if (!opponent || opponent == challenger || !challenger->CanSeeOrDetect(opponent))
+        return fail(PET_BATTLE_REQUEST_NOT_VALID_TARGET);
+
+    result = CheckDuelOpponent(challenger, opponent);
+    if (result != PET_BATTLE_REQUEST_OK)
+        return fail(result);
+
+    // the client has already found out that a battle isn't possible here
+    if (request.LocationResult != PET_BATTLE_REQUEST_OK)
+        return fail(request.LocationResult < PET_BATTLE_REQUEST_OK ? request.LocationResult : uint32(PET_BATTLE_REQUEST_NOT_HERE));
+
+    // both players walk to these positions
+    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+    {
+        G3D::Vector3 const& position = request.TeamPositions[i];
+        if (!MapManager::IsValidMapCoord(challenger->GetMapId(), position.x, position.y, position.z)
+            || !challenger->IsWithinDist3d(position.x, position.y, position.z, 2.0f * PET_BATTLE_DUEL_DISTANCE))
+            return fail(PET_BATTLE_REQUEST_NOT_HERE);
+    }
+
+    result = CheckLocationAndPets(challenger, request);
+    if (result != PET_BATTLE_REQUEST_OK)
+        return fail(result);
+
+    PetBattleDuelRequest& duelRequest = m_duelRequests[challenger->GetGUID()];
+    duelRequest.Request = request;
+    duelRequest.ExpireTime = time(nullptr) + PET_BATTLE_DUEL_REQUEST_TIME;
+
+    opponent->GetSession()->SendPetBattleChallenge(challenger->GetGUID(), request);
+}
+
+// The challenged player accepts or declines, or the challenger doesn't want to wait anymore. The guid always is the other player.
+void PetBattleSystem::AnswerDuel(Player* player, ObjectGuid guid, bool canceled)
+{
+    auto itr = m_duelRequests.find(guid);
+    if (itr == m_duelRequests.end() || itr->second.Request.OpponentGuid != player->GetGUID())
+    {
+        itr = m_duelRequests.find(player->GetGUID());
+        if (canceled && itr != m_duelRequests.end() && itr->second.Request.OpponentGuid == guid)
+            RemoveDuelRequest(itr);
+        return;
+    }
+
+    PetBattleRequest request = itr->second.Request;
+    m_duelRequests.erase(itr);
+
+    Player* challenger = ObjectAccessor::FindPlayer(guid);
+    if (canceled)
+    {
+        if (challenger)
+            challenger->GetSession()->SendPetBattleRequestFailed(PET_BATTLE_REQUEST_DECLINED);
+        return;
+    }
+
+    if (!challenger)
+    {
+        player->GetSession()->SendPetBattleRequestFailed(PET_BATTLE_REQUEST_NOT_VALID_TARGET);
+        return;
+    }
+
+    StartDuel(challenger, player, request);
+}
+
+void PetBattleSystem::StartDuel(Player* challenger, Player* opponent, PetBattleRequest& request)
+{
+    // a lot can have happened since the challenge
+    PetBattleRequestReason result = CheckPlayer(challenger);
+    if (result == PET_BATTLE_REQUEST_OK)
+        result = CheckDuelOpponent(challenger, opponent);
+    if (result == PET_BATTLE_REQUEST_OK)
+        result = CheckLocationAndPets(challenger, request);
+    if (result == PET_BATTLE_REQUEST_OK)
+        result = CheckPets(opponent);
+
+    if (result != PET_BATTLE_REQUEST_OK)
+    {
+        for (auto&& player : { challenger, opponent })
+            player->GetSession()->SendPetBattleRequestFailed(result);
+        return;
+    }
+
+    // other challenges are over for both of them
+    RemoveDuelRequests(challenger->GetGUID());
+    RemoveDuelRequests(opponent->GetGUID());
+
+    request.Type = PET_BATTLE_TYPE_PVP_DUEL;
+    request.Challenger = challenger;
+    request.Opponent = opponent;
+
+    Player* players[PET_BATTLE_MAX_TEAMS] = { challenger, opponent };
+    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+    {
+        G3D::Vector3 const& position = request.TeamPositions[i];
+        players[i]->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_NPC);
+        if (players[i]->GetExactDist2d(position.x, position.y) > 1.0f)
+            players[i]->GetMotionMaster()->MovePoint(0, position.x, position.y, position.z);
+    }
+
+    Create(request);
+}
+
+// tells the challenged player that there is no challenge anymore
+void PetBattleSystem::RemoveDuelRequest(PetBattleDuelRequestStore::iterator itr)
+{
+    ObjectGuid opponentGuid = itr->second.Request.OpponentGuid;
+    m_duelRequests.erase(itr);
+
+    if (Player* opponent = ObjectAccessor::FindPlayer(opponentGuid))
+        opponent->GetSession()->SendPetBattleRequestFailed(PET_BATTLE_REQUEST_DECLINED);
+}
+
+// removes the challenges of a player and the ones for this player
+void PetBattleSystem::RemoveDuelRequests(ObjectGuid guid)
+{
+    auto ownRequest = m_duelRequests.find(guid);
+    if (ownRequest != m_duelRequests.end())
+        RemoveDuelRequest(ownRequest);
+
+    for (auto itr = m_duelRequests.begin(); itr != m_duelRequests.end();)
+    {
+        if (itr->second.Request.OpponentGuid != guid)
+        {
+            ++itr;
+            continue;
+        }
+
+        if (Player* challenger = ObjectAccessor::FindPlayer(itr->first))
+            challenger->GetSession()->SendPetBattleRequestFailed(PET_BATTLE_REQUEST_DECLINED);
+        itr = m_duelRequests.erase(itr);
+    }
+}
+
+void PetBattleSystem::RemoveExpiredDuelRequests()
+{
+    time_t now = time(nullptr);
+    for (auto itr = m_duelRequests.begin(); itr != m_duelRequests.end();)
+    {
+        if (itr->second.ExpireTime <= now)
+            itr = m_duelRequests.erase(itr);
+        else
+            ++itr;
+    }
+}
+
+// must be called before the player is saved, the battle changes the health of the pets
+void PetBattleSystem::PlayerLogout(Player* player)
+{
+    RemoveDuelRequests(player->GetGUID());
+    ForfietBattle(player->GetGUID());
 }
 
 void PetBattleSystem::Create(PetBattleRequest const& request)

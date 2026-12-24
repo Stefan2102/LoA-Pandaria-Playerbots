@@ -621,7 +621,7 @@ void WorldSession::HandlePetBattleInput(WorldPacket& recvData)
 
     if (hasNewFrontPet)
     {
-        // make sure active pet is valid
+        // make sure active pet is valid, both teams count their own pets from 0
         if (newFrontPet >= PET_BATTLE_MAX_TEAM_PETS)
         {
             TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_INPUT - Player %u(%s) tried to switch to invalid front pet %u!",
@@ -645,7 +645,7 @@ void WorldSession::HandlePetBattleInput(WorldPacket& recvData)
     BattlePet* battlePet = nullptr;
     if (hasNewFrontPet)
     {
-        battlePet = team->GetPet(team->ConvertToLocalIndex(newFrontPet));
+        battlePet = team->GetPet(newFrontPet);
         if (!battlePet)
         {
             TC_LOG_DEBUG("network", "CMSG_PET_BATTLE_INPUT - Player %u(%s) tried to swap to invalid team battle pet %u!",
@@ -721,6 +721,82 @@ void WorldSession::HandlePetBattleRequestWild(WorldPacket& recvData)
     sPetBattleSystem->StartWildBattle(GetPlayer(), petBattleRequest);
 }
 
+void WorldSession::HandlePetBattleRequestPvp(WorldPacket& recvData)
+{
+    if (!sWorld->getBoolConfig(CONFIG_PET_BATTLES_ENABLED))
+    {
+        ChatHandler(this).SendSysMessage("Pet battles are disabled");
+        recvData.rfinish();
+        return;
+    }
+
+    PetBattleRequest petBattleRequest;
+
+    ObjectGuid guid;
+
+    recvData >> petBattleRequest.BattleOrigin.z;
+    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+        recvData >> petBattleRequest.TeamPositions[i].z >> petBattleRequest.TeamPositions[i].x >> petBattleRequest.TeamPositions[i].y;
+    recvData >> petBattleRequest.BattleOrigin.y >> petBattleRequest.BattleOrigin.x;
+
+    guid[1] = recvData.ReadBit();
+    bool hasBattleFacing = !recvData.ReadBit();
+    guid[2] = recvData.ReadBit();
+    guid[3] = recvData.ReadBit();
+    bool hasLocationResult = !recvData.ReadBit();
+    guid[4] = recvData.ReadBit();
+    guid[0] = recvData.ReadBit();
+    guid[5] = recvData.ReadBit();
+    guid[7] = recvData.ReadBit();
+    guid[6] = recvData.ReadBit();
+
+    recvData.ReadByteSeq(guid[3]);
+    recvData.ReadByteSeq(guid[0]);
+    recvData.ReadByteSeq(guid[4]);
+    recvData.ReadByteSeq(guid[2]);
+    recvData.ReadByteSeq(guid[6]);
+    recvData.ReadByteSeq(guid[5]);
+    recvData.ReadByteSeq(guid[7]);
+    recvData.ReadByteSeq(guid[1]);
+
+    petBattleRequest.OpponentGuid = guid;
+
+    if (hasBattleFacing)
+        recvData >> petBattleRequest.BattleFacing;
+
+    if (hasLocationResult)
+        recvData >> petBattleRequest.LocationResult;
+
+    sPetBattleSystem->RequestDuel(GetPlayer(), petBattleRequest);
+}
+
+// Answer to a challenge. The challenger also sends it to take the challenge back.
+void WorldSession::HandlePetBattleRequestUpdate(WorldPacket& recvData)
+{
+    ObjectGuid guid;
+
+    guid[4] = recvData.ReadBit();
+    guid[6] = recvData.ReadBit();
+    guid[7] = recvData.ReadBit();
+    guid[5] = recvData.ReadBit();
+    bool canceled = recvData.ReadBit();
+    guid[0] = recvData.ReadBit();
+    guid[2] = recvData.ReadBit();
+    guid[1] = recvData.ReadBit();
+    guid[3] = recvData.ReadBit();
+
+    recvData.ReadByteSeq(guid[7]);
+    recvData.ReadByteSeq(guid[1]);
+    recvData.ReadByteSeq(guid[0]);
+    recvData.ReadByteSeq(guid[5]);
+    recvData.ReadByteSeq(guid[6]);
+    recvData.ReadByteSeq(guid[2]);
+    recvData.ReadByteSeq(guid[4]);
+    recvData.ReadByteSeq(guid[3]);
+
+    sPetBattleSystem->AnswerDuel(GetPlayer(), guid, canceled);
+}
+
 void WorldSession::HandlePetBattleSetFrontPet(WorldPacket& recvData)
 {
     // This packets is sended in to cases:
@@ -776,6 +852,42 @@ void WorldSession::HandlePetBattleFinalNotify(WorldPacket& /*recvData*/)
 void WorldSession::SendPetBattleFinished()
 {
     WorldPacket data(SMSG_PET_BATTLE_FINISHED, 0);
+    SendPacket(&data);
+}
+
+void WorldSession::SendPetBattleChallenge(ObjectGuid challenger, PetBattleRequest const& request)
+{
+    WorldPacket data(SMSG_PET_BATTLE_PVP_CHALLENGE, 2 + 8 + 2 * 12 + 12 + 4 + 4);
+
+    data.WriteBit(challenger[4]);
+    data.WriteBit(0);                                   // !has location result
+    data.WriteBit(challenger[6]);
+    data.WriteBit(challenger[0]);
+    data.WriteBit(challenger[7]);
+    data.WriteBit(challenger[1]);
+    data.WriteBit(0);                                   // !has battle facing
+    data.WriteBit(challenger[5]);
+    data.WriteBit(challenger[2]);
+    data.WriteBit(challenger[3]);
+    data.FlushBits();
+
+    for (uint8 i = 0; i < PET_BATTLE_MAX_TEAMS; i++)
+        data << request.TeamPositions[i].x << request.TeamPositions[i].y << request.TeamPositions[i].z;
+
+    data.WriteByteSeq(challenger[4]);
+    data.WriteByteSeq(challenger[0]);
+    data << uint32(request.LocationResult);
+    data << float(request.BattleOrigin.z);
+    data << float(request.BattleFacing);
+    data << float(request.BattleOrigin.y);
+    data.WriteByteSeq(challenger[1]);
+    data << float(request.BattleOrigin.x);
+    data.WriteByteSeq(challenger[6]);
+    data.WriteByteSeq(challenger[7]);
+    data.WriteByteSeq(challenger[3]);
+    data.WriteByteSeq(challenger[2]);
+    data.WriteByteSeq(challenger[5]);
+
     SendPacket(&data);
 }
 

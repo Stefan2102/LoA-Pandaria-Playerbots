@@ -1153,9 +1153,12 @@ class TC_GAME_API WorldSession
         // Pet Battle
         void HandlePetBattleInput(WorldPacket& recvData);
         void HandlePetBattleRequestWild(WorldPacket& recvData);
+        void HandlePetBattleRequestPvp(WorldPacket& recvData);
+        void HandlePetBattleRequestUpdate(WorldPacket& recvData);
         void HandlePetBattleSetFrontPet(WorldPacket& recvData);
         void HandlePetBattleFinalNotify(WorldPacket& recvData);
 
+        void SendPetBattleChallenge(ObjectGuid challenger, PetBattleRequest const& request);
         void SendPetBattleRequestFailed(uint8 reason);
         void SendPetBattleFinished();
 

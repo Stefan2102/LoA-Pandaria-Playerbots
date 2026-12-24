@@ -27,7 +27,13 @@ enum PetBattleMisc
     PET_BATTLE_NULL_PET_INDEX   = -1,
 
     PET_BATTLE_SYSTEM_UPDATE_BATTLE_TIMER   = 300,
+
+    PET_BATTLE_PVP_ROUND_TIME               = 30000,    // time to make a move in a battle between players
+    PET_BATTLE_MAX_WALK_TIME                = 5000,     // time to reach the place of the battle
+    PET_BATTLE_DUEL_REQUEST_TIME            = 70,       // seconds, the client already gives up after 60
 };
+
+float const PET_BATTLE_DUEL_DISTANCE = 10.0f;
 
 // sent in SMSG_PET_BATTLE_REQUEST_FAILED
 enum PetBattleRequestReason
@@ -155,6 +161,10 @@ public:
 
     bool IsReady() const { return m_ready; }
 
+    // the player stands at the place of the team
+    bool IsPlaced() const { return m_placed; }
+    void SetPlaced() { m_placed = true; }
+
     void SetPendingMove(uint8 moveType, uint32 abilityId, BattlePet* newActivePet);
     PendingRoundMove GetPendingMove() { return m_pendingMove; }
 
@@ -195,6 +205,7 @@ private:
     BattlePet* m_activePet = nullptr;
     PetBattleTeamIndex m_teamIndex;
     bool m_ready = false;
+    bool m_placed = false;
     PendingRoundMove m_pendingMove;
 };
 
@@ -453,6 +464,7 @@ public:
     uint32 GetId() const { return m_battleId; }
     uint8 GetType() const { return m_type; }
     uint32 GetRound() const { return m_round; }
+    uint16 GetRemainingRoundTime() const;               // in seconds
     PetBattleState GetState() const { return m_state; }
     uint8 GetRoundResult() const { return HasDeadFrontPet() ? PET_BATTLE_ROUND_RESULT_CATCH_OR_KILL : PET_BATTLE_ROUND_RESULT_NORMAL; }
     bool HasDeadFrontPet() const;
@@ -467,6 +479,10 @@ public:
     void AddEffect(PetBattleEffect const& effect) { m_effects.push_back(effect); }
 
 private:
+    bool PlacePlayers();
+    void CancelBattle();
+    void ReleasePlayer(Player* player);
+    void HandleRoundTimeout();
     void ReplaceDeadPets(bool replaced = false);
     void ProcessAuras(PetBattleTeamIndex casterTeam);
     void CastAuraProcs(int8 procType, int8 pet, std::initializer_list<int8> objects);
@@ -481,7 +497,7 @@ private:
     void GiveVictoryCredit(Player* player);
 
     void SendRoundResults();
-    void SendFinalizeLocation(PetBattleRequest const& request);
+    void SendFinalizeLocation(Player* player);
     void SendInitialUpdate(Player* player);
     void SendFirstRound(Player* player);
     void SendRoundResult(Player* player);
@@ -494,7 +510,10 @@ private:
     PetBattleTeam* m_teams[PET_BATTLE_MAX_TEAMS] = { }; // teams participating in the battle
 
     uint8 m_type;
+    PetBattleRequest m_request;                         // place of the battle
     PetBattleState m_state = PetBattleState::Created;
+    bool m_started = false;                             // the players know about the battle
+    uint32 m_timer = 0;                                 // time since the players have to do something
     uint32 m_round = 0;
     PetBattleEffectStore m_effects;                     // current round effects
     std::vector<int8> m_deadPets;                       // global indexes of the pets that died in the current round
@@ -533,6 +552,15 @@ typedef std::map<uint64, uint32> PlayerPetBattleStore;
 
 typedef std::set<PetBattle*> PetBattleRemoveStore;
 
+struct PetBattleDuelRequest
+{
+    PetBattleRequest Request;
+    time_t ExpireTime = 0;
+};
+
+//           challenger
+typedef std::map<ObjectGuid, PetBattleDuelRequest> PetBattleDuelRequestStore;
+
 class PetBattleSystem
 {
 public:
@@ -550,6 +578,12 @@ public:
     void StartWildBattle(Player* player, PetBattleRequest& request);
     void StartTrainerBattle(Player* player, Creature* trainer);
 
+    void RequestDuel(Player* challenger, PetBattleRequest& request);
+    void AnswerDuel(Player* player, ObjectGuid guid, bool canceled);
+
+    void PreparePlayer(Player* player, Unit* opponent, G3D::Vector3 const& opponentPosition);
+    void PlayerLogout(Player* player);
+
     void Create(PetBattleRequest const& request);
     void Remove(PetBattle* petBattle);
 
@@ -560,8 +594,15 @@ public:
 
 private:
     PetBattleRequestReason CheckPlayer(Player* player);
+    PetBattleRequestReason CheckLocation(Player* player, PetBattleRequest& request);
+    PetBattleRequestReason CheckPets(Player* player);
     PetBattleRequestReason CheckLocationAndPets(Player* player, PetBattleRequest& request);
-    void PreparePlayer(Player* player, Creature* opponent, PetBattleRequest const& request);
+    PetBattleRequestReason CheckDuelOpponent(Player* challenger, Player* opponent);
+
+    void StartDuel(Player* challenger, Player* opponent, PetBattleRequest& request);
+    void RemoveDuelRequest(PetBattleDuelRequestStore::iterator itr);
+    void RemoveDuelRequests(ObjectGuid guid);
+    void RemoveExpiredDuelRequests();
 
     uint32 m_globalPetBattleId;
     PetBattleStore m_petBattles;                        // contains battle ids to pet battle instances
@@ -569,6 +610,8 @@ private:
 
     uint32 m_updatePetBattlesTimer;
     PetBattleRemoveStore m_petBattlesToRemove;
+
+    PetBattleDuelRequestStore m_duelRequests;           // challenges that wait for an answer
 };
 
 #define sPetBattleSystem PetBattleSystem::instance()
