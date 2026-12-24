@@ -254,11 +254,12 @@ void BattlePetMgr::SaveSlotsToDb(CharacterDatabaseTransaction trans)
 
 BattlePet* BattlePetMgr::GetBattlePet(uint64 id) const
 {
-    for (BattlePetSet::iterator itr = BattlePets.begin(); itr != BattlePets.end(); itr++)
-        if ((*itr)->GetId() == id)
-            return *itr;
+    // deleted pets stay in the list until the next save
+    for (auto&& battlePet : BattlePets)
+        if (battlePet->GetId() == id && battlePet->GetDbState() != BATTLE_PET_DB_STATE_DELETE)
+            return battlePet;
 
-    return NULL;
+    return nullptr;
 }
 
 uint8 BattlePetMgr::GetBattlePetCount(uint16 speciesId) const
@@ -441,7 +442,8 @@ void BattlePetMgr::Create(uint32 speciesId, uint8 level, uint8 breed, uint8 qual
     if (!breed)
         breed = sObjectMgr->BattlePetGetRandomBreed(speciesId);
 
-    if (!quality)
+    // zero is a valid quality, poor pets have it
+    if (quality == BATTLE_PET_RANDOM_QUALITY)
         quality = sObjectMgr->BattlePetGetRandomQuality(speciesId);
 
     BattlePet* battlePet = new BattlePet(id, speciesId, battlePetEntry->FamilyId, level, quality, breed, m_owner);
@@ -528,8 +530,9 @@ bool BattlePetMgr::CanStoreBattlePet(uint16 species) const
     if (!battlePetEntry)
         return false;
 
-    // player is only allowed a maximum of 500 battle pets
-    if (BattlePets.size() > BATTLE_PET_MAX_JOURNAL_PETS)
+    // the journal only has a limited number of places
+    auto isStored = [](BattlePet const* battlePet) { return battlePet->GetDbState() != BATTLE_PET_DB_STATE_DELETE; };
+    if (std::count_if(BattlePets.begin(), BattlePets.end(), isStored) >= BATTLE_PET_MAX_JOURNAL_PETS)
         return false;
 
     // player is only allowed 3 of each battle pet unless it has BATTLE_PET_FLAG_UNIQUE flag
@@ -548,18 +551,31 @@ bool BattlePetMgr::CanStoreBattlePet(uint16 species) const
 #define BATTLE_PET_ABILITY_PRISTINE_TRAP 135
 #define BATTLE_PET_ABILITY_GM_TRAP       549
 
+uint8 BattlePetMgr::GetTrapLevel() const
+{
+    if (m_owner->HasAchieved(ACHIEVEMENT_PRO_PET_CREW))
+        return BATTLE_PET_TRAP_LEVEL_PRISTINE;
+    if (m_owner->HasAchieved(ACHIEVEMENT_GOING_TO_NEED_MORE_TRAPS))
+        return BATTLE_PET_TRAP_LEVEL_STRONG;
+
+    return BATTLE_PET_TRAP_LEVEL_NORMAL;
+}
+
+// The best trap the player owns. The client also shows it while it can't be used yet, see HasTrap.
 uint32 BattlePetMgr::GetTrapAbility() const
 {
-    if (HasLoadoutFlag(BATTLE_PET_LOADOUT_TRAP))
-        return BATTLE_PET_ABILITY_TRAP;
-    if (HasLoadoutFlag(BATTLE_PET_LOADOUT_STRONG_TRAP))
-        return BATTLE_PET_ABILITY_STRONG_TRAP;
-    if (HasLoadoutFlag(BATTLE_PET_LOADOUT_PRISTINE_TRAP))
-        return BATTLE_PET_ABILITY_PRISTINE_TRAP;
     if (HasLoadoutFlag(BATTLE_PET_LOADOUT_GM_TRAP))
         return BATTLE_PET_ABILITY_GM_TRAP;
 
-    return 0;
+    switch (GetTrapLevel())
+    {
+        case BATTLE_PET_TRAP_LEVEL_PRISTINE:
+            return BATTLE_PET_ABILITY_PRISTINE_TRAP;
+        case BATTLE_PET_TRAP_LEVEL_STRONG:
+            return BATTLE_PET_ABILITY_STRONG_TRAP;
+        default:
+            return BATTLE_PET_ABILITY_TRAP;
+    }
 }
 
 void BattlePetMgr::SendBattlePetDeleted(ObjectGuid id)
@@ -593,6 +609,13 @@ void BattlePetMgr::SendBattlePetJournalLock()
 
     /*WorldPacket data(SMSG_BATTLE_PET_JOURNAL_LOCK_DENINED, 0);
     m_owner->GetSession()->SendPacket(&data);*/
+}
+
+void BattlePetMgr::SendBattlePetTrapLevel()
+{
+    WorldPacket data(SMSG_BATTLE_PET_TRAP_LEVEL, 2);
+    data << uint16(GetTrapLevel());
+    m_owner->GetSession()->SendPacket(&data);
 }
 
 void BattlePetMgr::SendBattlePetJournal()

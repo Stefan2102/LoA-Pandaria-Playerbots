@@ -30,6 +30,7 @@ enum
     BATTLE_PET_MAX_JOURNAL_PETS    = 1000,
     BATTLE_PET_MAX_LOADOUT_SLOTS   = 3,
     BATTLE_PET_CAGE_ITEM_ID        = 82800,
+    BATTLE_PET_RANDOM_QUALITY      = 0xFF,
 };
 
 enum BattlePetLoadoutSlots
@@ -49,8 +50,8 @@ enum BattlePetLoadoutFlags
     BATTLE_PET_LOADOUT_SLOT_FLAG_SLOT_2         = 0x02,
     BATTLE_PET_LOADOUT_SLOT_FLAG_SLOT_3         = 0x04,
     BATTLE_PET_LOADOUT_TRAP                     = 0x08,
-    BATTLE_PET_LOADOUT_STRONG_TRAP              = 0x10,
-    BATTLE_PET_LOADOUT_PRISTINE_TRAP            = 0x20,
+    BATTLE_PET_LOADOUT_STRONG_TRAP              = 0x10, // unused, the better traps depend on achievements
+    BATTLE_PET_LOADOUT_PRISTINE_TRAP            = 0x20, // ...
     BATTLE_PET_LOADOUT_GM_TRAP                  = 0x40
 };
 
@@ -65,6 +66,19 @@ enum BattlePetJournalFlags
     BATTLE_PET_JOURNAL_FLAG_ABILITY_1           = 0x10, // ability flags are set if the second ability for that slot is selected
     BATTLE_PET_JOURNAL_FLAG_ABILITY_2           = 0x20, // ...
     BATTLE_PET_JOURNAL_FLAG_ABILITY_3           = 0x40  // ...
+};
+
+enum BattlePetTrapLevel
+{
+    BATTLE_PET_TRAP_LEVEL_NORMAL                = 1,
+    BATTLE_PET_TRAP_LEVEL_STRONG                = 2,
+    BATTLE_PET_TRAP_LEVEL_PRISTINE              = 3
+};
+
+enum BattlePetAchievements
+{
+    ACHIEVEMENT_GOING_TO_NEED_MORE_TRAPS        = 6556, // capture 50 pets, rewards the Strong Trap
+    ACHIEVEMENT_PRO_PET_CREW                    = 6581  // raise 30 pets to level 25, rewards the Pristine Trap
 };
 
 enum BattlePetSpells
@@ -109,16 +123,19 @@ public:
     uint8 GetLoadoutFlags() const { return m_loadoutFlags; };
     void SetLoadoutFlag(uint8 flag);
 
-    void Create(uint32 speciesId, uint8 level = 1, uint8 breed = 0, uint8 quality = 0, bool ignoreChecks = false);
+    void Create(uint32 speciesId, uint8 level = 1, uint8 breed = 0, uint8 quality = BATTLE_PET_RANDOM_QUALITY, bool ignoreChecks = false);
     void Delete(BattlePet* battlePet);
     void CageBattlePet(ObjectGuid guid);
 
     bool CanStoreBattlePet(uint16 species) const;
+    bool HasTrap() const { return HasLoadoutFlag(BATTLE_PET_LOADOUT_TRAP) || HasLoadoutFlag(BATTLE_PET_LOADOUT_GM_TRAP); }
+    uint8 GetTrapLevel() const;
     uint32 GetTrapAbility() const;
 
     void SendBattlePetDeleted(ObjectGuid id);
     void SendBattlePetJournalLock();
     void SendBattlePetJournal();
+    void SendBattlePetTrapLevel();
     void SendBattlePetSlotUpdate(uint8 slot, bool notification, ObjectGuid id = ObjectGuid::Empty);
     void SendBattlePetUpdate(BattlePet* battlePet, bool notification);
 

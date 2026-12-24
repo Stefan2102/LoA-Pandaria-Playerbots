@@ -282,6 +282,7 @@ void WorldSession::HandleBattlePetRequestJournal(WorldPacket& recvData)
     TC_LOG_DEBUG("network", "WORLD: Received CMSG_BATTLE_PET_REQUEST_JOURNAL");
 
     GetPlayer()->GetBattlePetMgr().SendBattlePetJournal();
+    GetPlayer()->GetBattlePetMgr().SendBattlePetTrapLevel();
 }
 
 void WorldSession::HandleBattlePetSetBattleSlot(WorldPacket& recvData)

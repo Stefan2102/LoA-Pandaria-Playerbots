@@ -361,6 +361,7 @@ enum PetBattleTrapStatus
 {
     PET_BATTLE_TRAP_STATUS_DISABLED             = 0,
     PET_BATTLE_TRAP_STATUS_ENABLED              = 1,
+    PET_BATTLE_TRAP_STATUS_NO_TRAP              = 2,        // no pet has reached level 3 yet
     PET_BATTLE_TRAP_STATUS_CANT_TRAP_DEAD_PET   = 3,
     PET_BATTLE_TRAP_STATUS_HEALTH_TOO_HIGH      = 4,
     PET_BATTLE_TRAP_STATUS_TOO_MANY_PETs        = 5,
@@ -475,6 +476,7 @@ private:
     void AdvanceTurn(int8 source);
     void SendMaxHealth(int8 source, int8 pet, uint32 abilityEffect, uint16 sourceAura);
     void ContinueBattle();
+    void SaveCagedPet(Player* player);
     void GiveVictoryCredit(Player* player);
 
     void SendRoundResults();

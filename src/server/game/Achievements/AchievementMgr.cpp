@@ -2504,6 +2504,10 @@ void AchievementMgr::CompletedAchievement(AchievementEntry const* achievement, P
     if (achievement->CategoryId == 15118 || achievement->CategoryId == 15119 || achievement->CategoryId == 15120)
         UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_PET_BATTLE_ACHIEVEMENT_POINTS, 0, 0, 0, nullptr, referencePlayer);
 
+    // the player can use a better trap in pet battles now
+    if ((achievement->ID == ACHIEVEMENT_GOING_TO_NEED_MORE_TRAPS || achievement->ID == ACHIEVEMENT_PRO_PET_CREW) && !referencePlayer->GetSession()->PlayerLoading())
+        referencePlayer->GetBattlePetMgr().SendBattlePetTrapLevel();
+
     // FIXME: A Test of Valor and similar quest (32474, 32476)
     if (achievement->ID == 8030 || achievement->ID == 8031)
         referencePlayer->KilledMonsterCredit(69145);

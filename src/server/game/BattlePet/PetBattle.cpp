@@ -161,30 +161,27 @@ uint8 PetBattleTeam::GetTrapStatus() const
     if (m_teamIndex == PET_BATTLE_TEAM_OPPONENT)
         return PET_BATTLE_TRAP_STATUS_DISABLED;
 
-    auto &battlePetMgr = m_owner->GetBattlePetMgr();
-
-    // player needs to have a trap ability
-    if (!battlePetMgr.GetTrapAbility())
-        return PET_BATTLE_TRAP_STATUS_DISABLED;
-
     // player can only catch a single pet per battle
     if (m_petBattle->GetCagedPet())
         return PET_BATTLE_TRAP_STATUS_ALREADY_TRAPPED;
 
-    auto team = m_petBattle->GetTeam(PET_BATTLE_TEAM_OPPONENT);
-
-    if (!team->GetActivePet()->IsAlive())
+    auto target = m_petBattle->Opponent()->GetActivePet();
+    if (!target->IsAlive())
         return PET_BATTLE_TRAP_STATUS_CANT_TRAP_DEAD_PET;
 
-    // make sure player can store more battle pets
-    if (!battlePetMgr.CanStoreBattlePet(team->GetActivePet()->GetSpecies()))
-        return PET_BATTLE_TRAP_STATUS_TOO_MANY_PETs;
+    if (HasBattlePetSpeciesFlag(target->GetSpecies(), BATTLE_PET_FLAG_NOT_TAMEABLE) || target->GetQuality() >= ITEM_QUALITY_LEGENDARY)
+        return PET_BATTLE_TRAP_STATUS_NOT_CAPTURABLE;
 
-    // check if pet is below 35% health
-    if (team->GetActivePet()->GetCurrentHealth() > CalculatePct(team->GetActivePet()->GetMaxHealth(), 35))
+    // only pets below 35% health can be caught
+    if (target->GetCurrentHealth() * 100 >= target->GetMaxHealth() * 35)
         return PET_BATTLE_TRAP_STATUS_HEALTH_TOO_HIGH;
 
-    return PET_BATTLE_TRAP_STATUS_ENABLED;
+    // make sure player can store more battle pets
+    auto& battlePetMgr = m_owner->GetBattlePetMgr();
+    if (!battlePetMgr.CanStoreBattlePet(target->GetSpecies()))
+        return PET_BATTLE_TRAP_STATUS_TOO_MANY_PETs;
+
+    return battlePetMgr.HasTrap() ? PET_BATTLE_TRAP_STATUS_ENABLED : PET_BATTLE_TRAP_STATUS_NO_TRAP;
 }
 
 bool PetBattleTeam::CanSwap(BattlePet* battlePet) const
@@ -575,31 +572,8 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
                 }
             }
 
-            // save captured pets
             if (m_winningTeam == team && GetType() == PET_BATTLE_TYPE_PVE)
-            {
-                if (auto battlePet = GetCagedPet())
-                {
-                    auto &battlePetMgr = player->GetBattlePetMgr();
-                    if (!battlePetMgr.CanStoreBattlePet(battlePet->GetSpecies()))
-                        continue;
-
-                    uint8 level = battlePet->GetLevel();
-
-                    // level 16-20 pets lose 1 level when caught
-                    if (level >= 16 && level <= 20)
-                        level--;
-                    // level 21-25 pets lose 2 levels when caught
-                    else if (level >= 21 && level <= 25)
-                        level -= 2;
-
-                    battlePetMgr.Create(battlePet->GetSpecies(), level, battlePet->GetBreed(), battlePet->GetQuality());
-                    player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_CAPTURE_BATTLE_PET, battlePet->GetSpecies(), uint32(1 << battlePet->GetFamilty()), 0, player);
-                    player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_CAPTURE_BATTLE_PET2, 1, 0, 0, player);
-                    // "Got one!" (31550, 31551, 31555, 31570 and the other variants) count a capture as this credit
-                    player->KilledMonsterCredit(65356);
-                }
-            }
+                SaveCagedPet(player);
 
             if (team == m_winningTeam)
             {
@@ -632,6 +606,27 @@ void PetBattle::EndBattle(PetBattleTeam* lostTeam, bool forfeit)
     }
 
     m_state = PetBattleState::Finished;
+}
+
+// the player keeps the caught pet after winning the battle
+void PetBattle::SaveCagedPet(Player* player)
+{
+    auto battlePet = GetCagedPet();
+    if (!battlePet || !player->GetBattlePetMgr().CanStoreBattlePet(battlePet->GetSpecies()))
+        return;
+
+    // level 16-20 pets lose 1 level when caught, higher ones lose 2
+    uint8 level = battlePet->GetLevel();
+    if (level > 20)
+        level -= 2;
+    else if (level > 15)
+        level -= 1;
+
+    player->GetBattlePetMgr().Create(battlePet->GetSpecies(), level, battlePet->GetBreed(), battlePet->GetQuality());
+    player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_CAPTURE_BATTLE_PET, battlePet->GetSpecies(), uint32(1 << battlePet->GetFamilty()), 0, player);
+    player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_CAPTURE_BATTLE_PET2, 1, 0, 0, player);
+    // "Got one!" (31550, 31551, 31555, 31570 and the other variants) count a capture as this credit
+    player->KilledMonsterCredit(65356);
 }
 
 // quest credit for winning a battle that wasn't against another player
@@ -1094,6 +1089,9 @@ void PetBattle::RevivePet(int8 source, int8 target, uint32 abilityEffect, uint16
 void PetBattle::Catch(int8 source, int8 target, uint32 abilityEffect)
 {
     KillPet(source, target, abilityEffect, 0);
+
+    // nothing can bring a caught pet back into the battle
+    RemoveAllAuras(target);
     m_cagedPet = GetPet(target);
 }
 

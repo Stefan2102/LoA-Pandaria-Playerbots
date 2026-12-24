@@ -604,6 +604,7 @@ enum OpcodeServer : uint16
     SMSG_BATTLE_PET_QUERY_NAME_RESPONSE                          = 0x1540,
     SMSG_BATTLE_PET_SLOT_UPDATE                                  = 0x16AF,
     SMSG_BATTLE_PET_UPDATE                                       = 0x041A,
+    SMSG_BATTLE_PET_TRAP_LEVEL                                   = 0x1612,
     SMSG_BINDER_CONFIRM                                          = 0x1287,
     SMSG_BIND_POINT_UPDATE                                       = 0x0E3B,
     SMSG_BLACK_MARKET_BID_ON_ITEM_RESULT                         = 0x148A,
