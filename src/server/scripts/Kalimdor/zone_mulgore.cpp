@@ -191,7 +191,8 @@ public:
                         case 5:
                             me->HandleEmoteStateCommand(EMOTE_STATE_NONE);
                             Reset();
-                            me->GetMotionMaster()->Clear();
+                            // SpellHit put him on idle, so start his round through the village again
+                            me->GetMotionMaster()->Initialize();
                             break;
                     }
                 }
@@ -273,12 +274,14 @@ struct npc_bristleback_invader : public ScriptedAI
         if (!UpdateVictim())
             return;
 
-        cast_rend_timer -= diff;
-        if (cast_rend_timer <= 0)
+        // The timer is unsigned, so it must never be counted below zero
+        if (cast_rend_timer <= diff)
         {
             cast_rend_timer = 30000;
             DoCastVictim(11977);
         }
+        else
+            cast_rend_timer -= diff;
 
         DoMeleeAttackIfReady();
     }
