@@ -17,6 +17,7 @@
 
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
+#include "SpellScript.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "DBCStores.h"
@@ -320,8 +321,50 @@ private:
     }
 };
 
+// 90245 (Stormwind) and 90244 (Orgrimmar) - Teleport to Vashj'ir
+// The portals lead to the newest base the player has unlocked. The last one is the destination in spell_target_position.
+class spell_teleport_to_vashjir : public SpellScript
+{
+    PrepareSpellScript(spell_teleport_to_vashjir);
+
+    enum
+    {
+        SPELL_TELEPORT_ALLIANCE     = 90245,
+
+        QUEST_SILVER_TIDE_HOLLOW    = 25222,
+        QUEST_FULL_CIRCLE_ALLIANCE  = 26219,
+        QUEST_FULL_CIRCLE_HORDE     = 26221
+    };
+
+    void SelectBase(SpellDestination& destination)
+    {
+        Player* player = GetCaster()->ToPlayer();
+        if (!player)
+            return;
+
+        bool const alliance = GetSpellInfo()->Id == SPELL_TELEPORT_ALLIANCE;
+
+        // Darkbreak Cove or Tenebrous Cavern
+        if (player->GetQuestRewardStatus(alliance ? QUEST_FULL_CIRCLE_ALLIANCE : QUEST_FULL_CIRCLE_HORDE))
+            return;
+
+        if (player->GetQuestRewardStatus(QUEST_SILVER_TIDE_HOLLOW))
+            destination._position.Relocate(-6101.31f, 4286.25f, -351.63f, 2.15f);
+        else if (alliance)  // the Briny Cutter
+            destination._position.Relocate(-4458.93f, 3801.23f, -81.92f, 1.0f);
+        else                // the Immortal Coil
+            destination._position.Relocate(-4609.82f, 3981.23f, -70.54f, 2.0f);
+    }
+
+    void Register() override
+    {
+        OnDestinationTargetSelect += SpellDestinationTargetSelectFn(spell_teleport_to_vashjir::SelectBase, EFFECT_0, TARGET_DEST_DB);
+    }
+};
+
 void AddSC_vashjir()
 {
+    new spell_script<spell_teleport_to_vashjir>("spell_teleport_to_vashjir");
     new creature_script<npc_drowning_soldier_and_warrior>("npc_drowning_soldier_and_warrior");
     new transport_ship_to_vashjir();
 }
