@@ -1150,9 +1150,37 @@ struct npc_summoned_orphan : public PassiveAI
 {
     npc_summoned_orphan(Creature* c) : PassiveAI(c) { }
 
-    enum { RANDOM_POINT = 1000 };
+    enum
+    {
+        RANDOM_POINT            = 1000,
+
+        DATA_ICE_CREAM          = 2,    // sent by the ice cream sellers
+        ICE_CREAM_SHARED        = 3,
+
+        TEXT_ICE_CREAM_FIRST    = 10,
+        TEXT_ICE_CREAM_LAST     = 13,
+        ICE_CREAM_TALK_COOLDOWN = 112 * IN_MILLISECONDS
+    };
 
     TaskScheduler scheduler;
+    uint32 iceCreamTalkTime = 0;
+
+    void SetData(uint32 id, uint32 value) override
+    {
+        if (id != DATA_ICE_CREAM || value != ICE_CREAM_SHARED)
+            return;
+
+        if (iceCreamTalkTime && GetMSTimeDiffToNow(iceCreamTalkTime) < ICE_CREAM_TALK_COOLDOWN)
+            return;
+
+        iceCreamTalkTime = getMSTime();
+
+        for (uint8 text = TEXT_ICE_CREAM_FIRST; text <= TEXT_ICE_CREAM_LAST; ++text)
+            scheduler.Schedule(Seconds(2 + 5 * (text - TEXT_ICE_CREAM_FIRST)), [this, text](TaskContext)
+            {
+                Talk(text);
+            });
+    }
 
     void IsSummonedBy(Unit* summoner) override
     {
