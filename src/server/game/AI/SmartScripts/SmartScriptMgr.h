@@ -1182,7 +1182,11 @@ enum SMARTAI_TARGETS
     SMART_TARGET_VEHICLE_ACCESSORY              = 29,   // seat number (vehicle can target it's own accessory)
     SMART_TARGET_CLOSEST_UNSPAWNED_GAMEOBJECT   = 30,   // entry(0any), maxDist
 
-    SMART_TARGET_END                            = 31
+    SMART_TARGET_END                            = 31,
+
+    SMART_TARGET_project                        = 50,
+    SMART_TARGET_INVOKER_SUMMONS                = 50,   // CreatureEntry(0any): creatures the invoker summoned or controls, and the summons of those
+    SMART_TARGET_END_project                    = 51
 };
 
 struct SmartTarget
@@ -1288,6 +1292,11 @@ struct SmartTarget
         {
             uint32 seat;
         } vehicle;
+
+        struct
+        {
+            uint32 entry;
+        } invokerSummons;
     };
 };
 
@@ -1543,7 +1552,7 @@ class SmartAIMgr
 
         /*inline bool IsTargetValid(SmartScriptHolder e, int32 target)
         {
-            if (target < SMART_TARGET_NONE || target >= SMART_TARGET_END)
+            if (target < SMART_TARGET_NONE || (target >= SMART_TARGET_END && target < SMART_TARGET_project) || target >= SMART_TARGET_END_project)
             {
                 TC_LOG_ERROR("sql.sql", "SmartAIMgr: Entry %d SourceType %u Event %u Action %u uses invalid Target type %d, skipped.", e.entryOrGuid, e.GetScriptType(), e.event_id, e.GetActionType(), target);
                 return false;

@@ -1456,7 +1456,8 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
                 e.GetTargetType() == SMART_TARGET_GAMEOBJECT_GUID || e.GetTargetType() == SMART_TARGET_GAMEOBJECT_DISTANCE ||
                 e.GetTargetType() == SMART_TARGET_CLOSEST_CREATURE || e.GetTargetType() == SMART_TARGET_CLOSEST_GAMEOBJECT ||
                 e.GetTargetType() == SMART_TARGET_OWNER_OR_SUMMONER || e.GetTargetType() == SMART_TARGET_ACTION_INVOKER ||
-                e.GetTargetType() == SMART_TARGET_CLOSEST_ENEMY || e.GetTargetType() == SMART_TARGET_CLOSEST_FRIENDLY)
+                e.GetTargetType() == SMART_TARGET_CLOSEST_ENEMY || e.GetTargetType() == SMART_TARGET_CLOSEST_FRIENDLY ||
+                e.GetTargetType() == SMART_TARGET_INVOKER_SUMMONS)
             {
                 ObjectList* targets = GetTargets(e, unit);
                 if (!targets)
@@ -2095,7 +2096,8 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
                              e.GetTargetType() == SMART_TARGET_GAMEOBJECT_GUID || e.GetTargetType() == SMART_TARGET_GAMEOBJECT_DISTANCE ||
                              e.GetTargetType() == SMART_TARGET_CLOSEST_CREATURE || e.GetTargetType() == SMART_TARGET_CLOSEST_GAMEOBJECT ||
                              e.GetTargetType() == SMART_TARGET_OWNER_OR_SUMMONER || e.GetTargetType() == SMART_TARGET_ACTION_INVOKER ||
-                             e.GetTargetType() == SMART_TARGET_CLOSEST_ENEMY || e.GetTargetType() == SMART_TARGET_CLOSEST_FRIENDLY)
+                             e.GetTargetType() == SMART_TARGET_CLOSEST_ENEMY || e.GetTargetType() == SMART_TARGET_CLOSEST_FRIENDLY ||
+                             e.GetTargetType() == SMART_TARGET_INVOKER_SUMMONS)
                     {
                         (*itr)->ToCreature()->SetHomePosition((*itr)->GetPositionX(), (*itr)->GetPositionY(), (*itr)->GetPositionZ(), (*itr)->GetOrientation());
                     }
@@ -2992,6 +2994,54 @@ ObjectList* SmartScript::GetTargets(SmartScriptHolder const& e, Unit* invoker /*
 
                 if (Unit* owner = ObjectAccessor::GetUnit(*me, charmerOrOwnerGuid))
                     l->push_back(owner);
+            }
+            break;
+        }
+        case SMART_TARGET_INVOKER_SUMMONS:
+        {
+            if (!scriptTrigger)
+                break;
+
+            // The invoker may be a summon itself, in that case its summoner's other creatures count as well
+            Unit* root = scriptTrigger;
+            for (uint32 depth = 0; depth < 4; ++depth)
+            {
+                TempSummon* summon = root->ToTempSummon();
+                Unit* summoner = summon ? summon->GetSummoner() : nullptr;
+                if (!summoner || summoner == root)
+                    break;
+                root = summoner;
+            }
+
+            std::vector<Unit*> owners{ root };
+            std::set<ObjectGuid> seen{ root->GetGUID() };
+            auto collect = [&](Unit* unit)
+            {
+                if (!unit || !unit->IsInWorld() || !IsCreature(unit) || !seen.insert(unit->GetGUID()).second)
+                    return;
+
+                owners.push_back(unit);
+
+                if (uint32 entry = e.target.invokerSummons.entry)
+                {
+                    if (unit->GetEntry() == entry)
+                        l->push_back(unit);
+                    return;
+                }
+
+                // Without an entry only creatures of a script are meant, not pets, totems and companions
+                TempSummon* summon = unit->ToTempSummon();
+                if (!unit->ToCreature()->IsPet() && !(summon && summon->m_Properties && summon->m_Properties->Slot > 0))
+                    l->push_back(unit);
+            };
+
+            for (std::size_t i = 0; i < owners.size(); ++i)
+            {
+                Unit* owner = owners[i];
+                for (TempSummon* summon : owner->GetSummons())
+                    collect(summon);
+                for (Unit* controlled : owner->m_Controlled)
+                    collect(controlled);
             }
             break;
         }

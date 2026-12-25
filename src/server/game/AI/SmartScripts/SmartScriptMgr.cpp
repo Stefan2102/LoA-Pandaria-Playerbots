@@ -326,6 +326,12 @@ bool SmartAIMgr::IsTargetValid(SmartScriptHolder const& e)
             }
             break;
         }
+        case SMART_TARGET_INVOKER_SUMMONS:
+        {
+            if (e.target.invokerSummons.entry && !IsCreatureValid(e, e.target.invokerSummons.entry))
+                return false;
+            break;
+        }
         case SMART_TARGET_GAMEOBJECT_DISTANCE:
         case SMART_TARGET_GAMEOBJECT_RANGE:
         {
