@@ -241,6 +241,23 @@ class npc_lazy_peon : public CreatureScript
 };
 
 // Garrosh Hellscream warchief 39605
+enum GarroshSpeech
+{
+    QUEST_WARCHIEFS_BLESSING        = 13189,
+
+    SAY_SPEECH_CALL                 = 0,
+    SAY_SPEECH_ALLIANCE             = 1,
+    SAY_SPEECH_WELCOME              = 2,
+    SAY_SPEECH_FOR_THE_HORDE        = 3,
+
+    ACTION_WELCOME_DEATH_KNIGHT     = 1,
+
+    EVENT_SPEECH_CALL               = 1,
+    EVENT_SPEECH_ALLIANCE,
+    EVENT_SPEECH_WELCOME,
+    EVENT_SPEECH_FOR_THE_HORDE
+};
+
 class npc_garrosh_hellscream_warchief : public CreatureScript
 {
     public:
@@ -254,11 +271,32 @@ class npc_garrosh_hellscream_warchief : public CreatureScript
             return false;
         }
 
+        bool OnQuestReward(Player* /*player*/, Creature* creature, Quest const* quest, uint32 /*opt*/) override
+        {
+            if (quest->GetQuestId() == QUEST_WARCHIEFS_BLESSING)
+                creature->AI()->DoAction(ACTION_WELCOME_DEATH_KNIGHT);
+
+            return false;
+        }
+
         struct npc_garrosh_hellscream_warchiefAI : public ScriptedAI
         {
             npc_garrosh_hellscream_warchiefAI(Creature* creature) : ScriptedAI(creature) { }
 
             EventMap events;
+            EventMap speech; // the lines of his speech, spoken whether he is in combat or not
+
+            void DoAction(int32 action) override
+            {
+                // One speech at a time, no matter how many players hand in the quest
+                if (action != ACTION_WELCOME_DEATH_KNIGHT || !speech.Empty())
+                    return;
+
+                speech.ScheduleEvent(EVENT_SPEECH_CALL, 1 * IN_MILLISECONDS);
+                speech.ScheduleEvent(EVENT_SPEECH_ALLIANCE, 6 * IN_MILLISECONDS);
+                speech.ScheduleEvent(EVENT_SPEECH_WELCOME, 14 * IN_MILLISECONDS);
+                speech.ScheduleEvent(EVENT_SPEECH_FOR_THE_HORDE, 22 * IN_MILLISECONDS);
+            }
 
             void Reset() override
             {
@@ -274,6 +312,24 @@ class npc_garrosh_hellscream_warchief : public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
+                speech.Update(diff);
+
+                switch (speech.ExecuteEvent())
+                {
+                    case EVENT_SPEECH_CALL:
+                        Talk(SAY_SPEECH_CALL);
+                        break;
+                    case EVENT_SPEECH_ALLIANCE:
+                        Talk(SAY_SPEECH_ALLIANCE);
+                        break;
+                    case EVENT_SPEECH_WELCOME:
+                        Talk(SAY_SPEECH_WELCOME);
+                        break;
+                    case EVENT_SPEECH_FOR_THE_HORDE:
+                        Talk(SAY_SPEECH_FOR_THE_HORDE);
+                        break;
+                }
+
                 if (!UpdateVictim())
                     return;
 
