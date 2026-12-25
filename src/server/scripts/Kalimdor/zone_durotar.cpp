@@ -1333,8 +1333,275 @@ class AreaTrigger_at_ring_of_valor_entrance : public AreaTriggerScript
     }
 };
 
+/*######
+## Quest 25205: The Wolf and The Kodo
+## The shaman's fable: the player rides The Wolf through Durotar until it finds two battling kodos
+######*/
+
+enum TheWolfAndTheKodo
+{
+    NPC_THE_KODO                    = 39365,    // also the quest credit
+
+    SPELL_WOLF_HUNTING              = 73841,
+    SPELL_WOLF_DASH                 = 73851,
+    SPELL_KODO_STUN_WOLF            = 73866,
+    SPELL_KODO_RUMBLING_HOOVES      = 73868,
+
+    SAY_WOLF_HUNGRY                 = 0,
+    SAY_WOLF_HUNTS                  = 1,
+    SAY_WOLF_FINDS_KODOS            = 2,
+    SAY_WOLF_WEAKER_KODO_DIES       = 3,
+    SAY_WOLF_IS_KILLED              = 4,
+    SAY_WOLF_RETURN_TO_DUROTAR      = 5,
+
+    DATA_KODO_STATE                 = 1,
+    KODO_BATTLES                    = 0,
+    KODO_IN_FABLE                   = 1,        // still battling, but already part of someone's fable
+    KODO_STANDS                     = 2,
+    KODO_DEAD                       = 3,
+
+    SEAT_WOLF_DRIVER                = 0,
+    SEAT_WOLF_LISTENER              = 1,        // the player only watches from here
+
+    ZONE_ID_DUROTAR                 = 14,
+
+    EVENT_WOLF_HUNGRY               = 1,
+    EVENT_WOLF_LOOK_FOR_KODOS,
+    EVENT_WOLF_CHECK_ZONE,
+    EVENT_WOLF_WEAKER_KODO_DIES,
+    EVENT_WOLF_APPROACHES,
+    EVENT_WOLF_IS_KILLED,
+    EVENT_WOLF_FABLE_ENDS
+};
+
+static Position const ShinStonepillarPos = { 1289.3f, -4336.0f, 34.1f, 3.14f };
+
+struct npc_durotar_the_wolf : public ScriptedAI
+{
+    npc_durotar_the_wolf(Creature* creature) : ScriptedAI(creature) { }
+
+    EventMap events;
+    ObjectGuid playerGuid;
+    ObjectGuid winnerGuid;
+    ObjectGuid loserGuid;
+    uint32 lastHuntLine = 0;
+    uint32 leftDurotarAt = 0;
+    bool changesSeat = false;
+    bool ended = false;
+
+    // The script goes on while the player steers
+    void OnCharmed(bool /*apply*/) override { }
+    void AttackStart(Unit* /*who*/) override { }
+    void EnterEvadeMode(EvadeReason /*why*/) override { }
+
+    void SetKodo(ObjectGuid guid, uint32 state)
+    {
+        if (Creature* kodo = ObjectAccessor::GetCreature(*me, guid))
+            kodo->AI()->SetData(DATA_KODO_STATE, state);
+    }
+
+    void PassengerBoarded(Unit* passenger, int8 /*seatId*/, bool apply) override
+    {
+        if (passenger->GetTypeId() != TYPEID_PLAYER || changesSeat)
+            return;
+
+        if (!apply)
+        {
+            End();
+            return;
+        }
+
+        me->SetReactState(REACT_PASSIVE);
+        playerGuid = passenger->GetGUID();
+        DoCast(me, SPELL_WOLF_HUNTING, true);
+        events.ScheduleEvent(EVENT_WOLF_HUNGRY, 1000);
+        events.ScheduleEvent(EVENT_WOLF_LOOK_FOR_KODOS, 3000);
+        events.ScheduleEvent(EVENT_WOLF_CHECK_ZONE, 2000);
+    }
+
+    void SpellHit(Unit* /*caster*/, SpellInfo const* spell) override
+    {
+        if (spell->Id != SPELL_WOLF_DASH || !winnerGuid.IsEmpty())
+            return;
+
+        if (lastHuntLine && GetMSTimeDiffToNow(lastHuntLine) < 10 * IN_MILLISECONDS)
+            return;
+
+        lastHuntLine = getMSTime();
+        if (Player* player = ObjectAccessor::GetPlayer(*me, playerGuid))
+            Talk(SAY_WOLF_HUNTS, player);
+    }
+
+    // The kodos battle on for the next listener, whether this fable was heard to its end or not
+    void End()
+    {
+        if (ended)
+            return;
+
+        ended = true;
+        events.Reset();
+        SetKodo(winnerGuid, KODO_BATTLES);
+        SetKodo(loserGuid, KODO_BATTLES);
+        me->DespawnOrUnsummon(1);
+    }
+
+    bool FindKodos(Player* player)
+    {
+        Creature* winner = me->FindNearestCreature(NPC_THE_KODO, 15.0f);
+        if (!winner || winner->AI()->GetData(DATA_KODO_STATE) != KODO_BATTLES)
+            return false;
+
+        Creature* loser = nullptr;
+        for (Creature* kodo : winner->FindNearestCreatures(NPC_THE_KODO, 15.0f))
+            if (kodo != winner && kodo->AI()->GetData(DATA_KODO_STATE) == KODO_BATTLES)
+                loser = kodo;
+        if (!loser)
+            return false;
+
+        winnerGuid = winner->GetGUID();
+        loserGuid = loser->GetGUID();
+        SetKodo(winnerGuid, KODO_IN_FABLE);
+        SetKodo(loserGuid, KODO_IN_FABLE);
+
+        // From here on the fable goes its own way
+        changesSeat = true;
+        player->ChangeSeat(SEAT_WOLF_LISTENER);
+        changesSeat = false;
+
+        winner->CastSpell(me, SPELL_KODO_STUN_WOLF, true);
+        me->StopMoving();
+        me->SetFacingToObject(winner);
+        Talk(SAY_WOLF_FINDS_KODOS, player);
+
+        events.Reset();
+        events.ScheduleEvent(EVENT_WOLF_WEAKER_KODO_DIES, 5000);
+        events.ScheduleEvent(EVENT_WOLF_APPROACHES, 12000);
+        events.ScheduleEvent(EVENT_WOLF_IS_KILLED, 16000);
+        events.ScheduleEvent(EVENT_WOLF_FABLE_ENDS, 25000);
+        return true;
+    }
+
+    void CheckZone(Player* player)
+    {
+        if (me->GetZoneId() == ZONE_ID_DUROTAR)
+            leftDurotarAt = 0;
+        else if (!leftDurotarAt)
+        {
+            leftDurotarAt = getMSTime();
+            Talk(SAY_WOLF_RETURN_TO_DUROTAR, player);
+        }
+        else if (GetMSTimeDiffToNow(leftDurotarAt) > 11 * IN_MILLISECONDS)
+            player->ExitVehicle();
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (ended || playerGuid.IsEmpty())
+            return;
+
+        events.Update(diff);
+
+        while (uint32 eventId = events.ExecuteEvent())
+        {
+            Player* player = ObjectAccessor::GetPlayer(*me, playerGuid);
+            if (!player)
+            {
+                End();
+                return;
+            }
+
+            switch (eventId)
+            {
+                case EVENT_WOLF_HUNGRY:
+                    Talk(SAY_WOLF_HUNGRY, player);
+                    break;
+                case EVENT_WOLF_LOOK_FOR_KODOS:
+                    if (!FindKodos(player))
+                        events.ScheduleEvent(EVENT_WOLF_LOOK_FOR_KODOS, 500);
+                    break;
+                case EVENT_WOLF_CHECK_ZONE:
+                    CheckZone(player);
+                    if (ended)
+                        return;
+                    events.ScheduleEvent(EVENT_WOLF_CHECK_ZONE, 2000);
+                    break;
+                case EVENT_WOLF_WEAKER_KODO_DIES:
+                    SetKodo(winnerGuid, KODO_STANDS);
+                    SetKodo(loserGuid, KODO_DEAD);
+                    break;
+                case EVENT_WOLF_APPROACHES:
+                    Talk(SAY_WOLF_WEAKER_KODO_DIES, player);
+                    if (Creature* loser = ObjectAccessor::GetCreature(*me, loserGuid))
+                    {
+                        me->SetWalk(true);
+                        me->GetMotionMaster()->MovePoint(0, loser->GetNearPosition(3.0f, loser->GetRelativeAngle(me)));
+                    }
+                    break;
+                case EVENT_WOLF_IS_KILLED:
+                    me->StopMoving();
+                    if (Creature* winner = ObjectAccessor::GetCreature(*me, winnerGuid))
+                    {
+                        winner->SetFacingToObject(me);
+                        winner->CastSpell(winner, SPELL_KODO_RUMBLING_HOOVES, true);
+                    }
+                    Talk(SAY_WOLF_IS_KILLED, player);
+                    player->KilledMonsterCredit(NPC_THE_KODO);
+                    break;
+                case EVENT_WOLF_FABLE_ENDS:
+                    End();
+                    player->ExitVehicle();
+                    player->NearTeleportTo(ShinStonepillarPos.GetPositionX(), ShinStonepillarPos.GetPositionY(), ShinStonepillarPos.GetPositionZ(), ShinStonepillarPos.GetOrientation());
+                    return;
+            }
+        }
+    }
+};
+
+struct npc_durotar_the_kodo : public ScriptedAI
+{
+    npc_durotar_the_kodo(Creature* creature) : ScriptedAI(creature) { }
+
+    uint32 state = KODO_BATTLES;
+    uint32 emoteTimer = 1000;
+
+    void AttackStart(Unit* /*who*/) override { }
+
+    uint32 GetData(uint32 type) const override
+    {
+        return type == DATA_KODO_STATE ? state : 0;
+    }
+
+    void SetData(uint32 type, uint32 data) override
+    {
+        if (type != DATA_KODO_STATE)
+            return;
+
+        state = data;
+        me->SetStandState(state == KODO_DEAD ? UNIT_STAND_STATE_DEAD : UNIT_STAND_STATE_STAND);
+        if (state == KODO_BATTLES)
+            me->SetFacingTo(me->GetHomePosition().GetOrientation());
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (state != KODO_BATTLES && state != KODO_IN_FABLE)
+            return;
+
+        if (emoteTimer > diff)
+        {
+            emoteTimer -= diff;
+            return;
+        }
+
+        emoteTimer = urand(2000, 2500);
+        me->HandleEmoteCommand(RAND(EMOTE_ONESHOT_WOUND, EMOTE_ONESHOT_ATTACK_UNARMED, EMOTE_ONESHOT_WOUND_CRITICAL, EMOTE_ONESHOT_SPELL_CAST));
+    }
+};
+
 void AddSC_durotar()
 {
+    RegisterCreatureAI(npc_durotar_the_wolf);
+    RegisterCreatureAI(npc_durotar_the_kodo);
     new npc_lazy_peon();
     new npc_garrosh_hellscream_warchief();
     new npc_garrosh_horde_way_quest();
