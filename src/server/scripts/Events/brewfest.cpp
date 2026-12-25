@@ -16,7 +16,9 @@
 */
 
 #include "ScriptMgr.h"
+#include "ScriptedCreature.h"
 #include "CreatureTextMgr.h"
+#include "Containers.h"
 
 enum
 {
@@ -668,8 +670,551 @@ class event_brewfest_month : GameEventScript
         }
 };
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Dark Iron attack on the Brewfest camps. Mole machines bring dwarves who empty the festive kegs. Players drink a free
+// sampler and throw the mug at them. If one keg still holds brew after four minutes, the camp has won and the wreckage
+// of a mole machine stays behind. The next attack follows half an hour after the last one began.
+// ---------------------------------------------------------------------------------------------------------------------
+enum BrewfestDarkIronAttack
+{
+    NPC_BREWFEST_GENERATOR                  = 23703,
+    NPC_BREWFEST_DWARF_GUZZLER              = 23709,
+    NPC_BREWFEST_MOLE_MACHINE_BUNNY         = 23894,
+    NPC_BREWFEST_REVELER                    = 24484,
+    NPC_BREWFEST_DARK_IRON_HERALD           = 24536,
+    NPC_BREWFEST_STOUT                      = 24108,
+    NPC_BREWFEST_KEG_BARLEYBREW             = 23700,
+    NPC_BREWFEST_KEG_THUNDERBREW            = 23702,
+    NPC_BREWFEST_KEG_GORDOK                 = 23706,
+    NPC_BREWFEST_KEG_DROHN                  = 24372,
+    NPC_BREWFEST_KEG_TCHALI                 = 24373,
+    NPC_BREWFEST_BARKER_THUNDERBREW         = 23684,
+    NPC_BREWFEST_BARKER_GORDOK              = 23685,
+    NPC_BREWFEST_BARKER_DROHN               = 24492,
+    NPC_BREWFEST_BARKER_TCHALI              = 24493,
+
+    GO_BREWFEST_SUPER_BREW_STEIN            = 186478,
+    GO_BREWFEST_MOLE_MACHINE                = 188508,
+
+    ITEM_BREWFEST_SAMPLER                   = 33096,
+
+    SPELL_BREWFEST_KEG_MARKER               = 42761,
+    SPELL_BREWFEST_REVELER_CHUCKS_MUG       = 42535,    // the mug lands as a new sampler in the bags of whoever catches it
+    SPELL_BREWFEST_KNOCK_DOWN_POWER_UP      = 42695,    // the mugs that fly around a player with a super brew
+    SPELL_BREWFEST_DRUNKEN_MASTER           = 42696,
+    SPELL_BREWFEST_THROW_MUG                = 65039,
+    SPELL_BREWFEST_STOUT_CREDIT             = 47173,
+    SPELL_BREWFEST_PLAYERS_WON_A            = 48145,
+    SPELL_BREWFEST_PLAYERS_WON_H            = 49318,
+
+    WORLD_STATE_BREWFEST_DWARVES_BEATEN     = 3151,     // the herald reads the number out
+
+    SAY_GUZZLER_ARRIVE                      = 0,
+    SAY_REVELER_ALARM                       = 0,
+    SAY_HERALD_ATTACK                       = 0,
+    SAY_HERALD_SONG                         = 1,
+    SAY_HERALD_RETREAT                      = 2,
+    SAY_HERALD_VICTORY                      = 3,
+
+    DATA_BREWFEST_KEG_DRAINED               = 1,        // sips taken out of a keg
+    DATA_BREWFEST_KEG_ATTACK                = 2,        // 1 = the attack begins, 0 = it is over
+    DATA_BREWFEST_DWARF_BEATEN              = 3,
+    DATA_BREWFEST_KEGS_EMPTY                = 4,
+    DATA_BREWFEST_LEAVE                     = 5,
+    DATA_BARKER_ATTACK_BEGINS               = 3,        // these two are answered by the barkers' own scripts
+    DATA_BARKER_ATTACK_ENDS                 = 4,
+
+    BREWFEST_KEG_SIPS                       = 30,
+
+    EVENT_BREWFEST_ATTACK_BEGIN             = 1,
+    EVENT_BREWFEST_ATTACK_WON,
+    EVENT_BREWFEST_MOLE_MACHINE,
+    EVENT_BREWFEST_SUPER_BREW,
+    EVENT_BREWFEST_PICK_UP_BREW,
+    EVENT_BREWFEST_CHUCK_MUGS,
+    EVENT_BREWFEST_SONG,
+    EVENT_BREWFEST_MACHINE_OPENS,
+    EVENT_BREWFEST_DWARVES_LEAVE_MACHINE,
+    EVENT_BREWFEST_MACHINE_GONE,
+    EVENT_BREWFEST_FIND_KEG,
+    EVENT_BREWFEST_DRINK,
+    EVENT_BREWFEST_SHOVE_PLAYERS,
+
+    POINT_BREWFEST_KEG                      = 1
+};
+
+constexpr float  BREWFEST_CAMP_RANGE        = 200.0f;
+constexpr float  BREWFEST_ARRIVAL_RANGE     = 20.0f;
+constexpr float  BREWFEST_CROWD_RANGE       = 100.0f;
+constexpr uint32 BREWFEST_ATTACK_TIME       = 4 * MINUTE * IN_MILLISECONDS;
+constexpr uint32 BREWFEST_ATTACK_INTERVAL   = 30 * MINUTE * IN_MILLISECONDS;
+
+static std::list<uint32> const BrewfestKegs    = { NPC_BREWFEST_KEG_BARLEYBREW, NPC_BREWFEST_KEG_THUNDERBREW, NPC_BREWFEST_KEG_GORDOK, NPC_BREWFEST_KEG_DROHN, NPC_BREWFEST_KEG_TCHALI };
+static std::list<uint32> const BrewfestBarkers = { NPC_BREWFEST_BARKER_THUNDERBREW, NPC_BREWFEST_BARKER_GORDOK, NPC_BREWFEST_BARKER_DROHN, NPC_BREWFEST_BARKER_TCHALI };
+
+// 23703 - [DND] Brewfest Dark Iron Event Generator
+struct npc_brewfest_dark_iron_generator : public ScriptedAI
+{
+    npc_brewfest_dark_iron_generator(Creature* creature) : ScriptedAI(creature) { }
+
+    EventMap events;
+    bool attack = false;
+    uint32 beaten = 0;
+    uint32 begunAt = 0;
+    ObjectGuid heraldGuid;
+
+    void JustAppeared() override
+    {
+        me->SetReactState(REACT_PASSIVE);
+        events.Reset();
+        attack = false;
+        events.ScheduleEvent(EVENT_BREWFEST_ATTACK_BEGIN, 30 * IN_MILLISECONDS);
+    }
+
+    void EnterEvadeMode(EvadeReason /*why*/) override { }
+
+    void SetData(uint32 type, uint32 /*data*/) override
+    {
+        if (!attack)
+            return;
+
+        if (type == DATA_BREWFEST_DWARF_BEATEN)
+            ++beaten;
+        else if (type == DATA_BREWFEST_KEGS_EMPTY)
+            EndAttack(false);
+    }
+
+    void TellAll(std::list<uint32> const& entries, uint32 type, uint32 data)
+    {
+        for (Creature* creature : me->FindNearestCreatures(entries, BREWFEST_CAMP_RANGE))
+            if (creature->IsAIEnabled)
+                creature->AI()->SetData(type, data);
+    }
+
+    Creature* Herald() { return ObjectAccessor::GetCreature(*me, heraldGuid); }
+
+    Position GetArrivalPoint()
+    {
+        Position pos = me->GetRandomPoint(*me, BREWFEST_ARRIVAL_RANGE);
+        me->UpdateAllowedPositionZ(pos.m_positionX, pos.m_positionY, pos.m_positionZ);
+        return pos;
+    }
+
+    void PlaceSuperBrew(Position const& pos)
+    {
+        me->SummonGameObject(GO_BREWFEST_SUPER_BREW_STEIN, pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), pos.GetOrientation(), { }, MINUTE);
+    }
+
+    void BeginAttack()
+    {
+        attack = true;
+        beaten = 0;
+        begunAt = getMSTime();
+
+        TellAll(BrewfestKegs, DATA_BREWFEST_KEG_ATTACK, 1);
+        TellAll(BrewfestBarkers, DATA_BARKER_ATTACK_BEGINS, DATA_BARKER_ATTACK_BEGINS);
+        // Every barker puts a super brew on the ground before them
+        for (Creature* barker : me->FindNearestCreatures(BrewfestBarkers, BREWFEST_CAMP_RANGE))
+            PlaceSuperBrew(barker->GetNearPosition(1.5f, 0.0f));
+
+        if (Creature* herald = me->SummonCreature(NPC_BREWFEST_DARK_IRON_HERALD, *me, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(BREWFEST_ATTACK_TIME + 10 * IN_MILLISECONDS)))
+        {
+            heraldGuid = herald->GetGUID();
+            herald->AI()->Talk(SAY_HERALD_ATTACK);
+        }
+
+        events.Reset();
+        events.ScheduleEvent(EVENT_BREWFEST_ATTACK_WON, BREWFEST_ATTACK_TIME);
+        events.ScheduleEvent(EVENT_BREWFEST_MOLE_MACHINE, urand(1000, 3000));
+        events.ScheduleEvent(EVENT_BREWFEST_SUPER_BREW, urand(5000, 10000));
+        events.ScheduleEvent(EVENT_BREWFEST_PICK_UP_BREW, 3000);
+        events.ScheduleEvent(EVENT_BREWFEST_CHUCK_MUGS, 1000);
+        events.ScheduleEvent(EVENT_BREWFEST_SONG, urand(25000, 45000));
+    }
+
+    void EndAttack(bool won)
+    {
+        attack = false;
+        events.Reset();
+        events.ScheduleEvent(EVENT_BREWFEST_ATTACK_BEGIN, BREWFEST_ATTACK_INTERVAL - std::min(GetMSTimeDiffToNow(begunAt), BREWFEST_ATTACK_TIME));
+
+        TellAll({ NPC_BREWFEST_MOLE_MACHINE_BUNNY, NPC_BREWFEST_DWARF_GUZZLER }, DATA_BREWFEST_LEAVE, 0);
+        TellAll(BrewfestKegs, DATA_BREWFEST_KEG_ATTACK, 0);
+        TellAll(BrewfestBarkers, DATA_BARKER_ATTACK_ENDS, DATA_BARKER_ATTACK_ENDS);
+
+        std::list<GameObject*> steins;
+        me->GetGameObjectListWithEntryInGrid(steins, GO_BREWFEST_SUPER_BREW_STEIN, BREWFEST_CAMP_RANGE);
+        for (GameObject* stein : steins)
+            stein->Delete();
+
+        std::list<Player*> players;
+        me->GetPlayerListInGrid(players, BREWFEST_CAMP_RANGE);
+        for (Player* player : players)
+            player->SendUpdateWorldState(WORLD_STATE_BREWFEST_DWARVES_BEATEN, beaten);
+
+        if (Creature* herald = Herald())
+        {
+            herald->AI()->Talk(won ? SAY_HERALD_RETREAT : SAY_HERALD_VICTORY);
+            herald->DespawnOrUnsummon(5000);
+        }
+
+        if (won)
+            DoCast(me, me->GetMapId() == 1 ? SPELL_BREWFEST_PLAYERS_WON_H : SPELL_BREWFEST_PLAYERS_WON_A, true);
+    }
+
+    // Everyone who has no sampler left may catch a new one
+    void ChuckMugs()
+    {
+        std::list<Player*> players;
+        me->GetPlayerListInGrid(players, BREWFEST_CROWD_RANGE);
+        players.remove_if([](Player* player) { return !player->IsAlive() || player->HasItemCount(ITEM_BREWFEST_SAMPLER); });
+        if (players.empty())
+            return;
+
+        for (Creature* reveler : me->FindNearestCreatures(NPC_BREWFEST_REVELER, BREWFEST_CROWD_RANGE))
+        {
+            ObjectGuid playerGuid = Trinity::Containers::SelectRandomContainerElement(players)->GetGUID();
+            reveler->m_Events.Schedule(urand(0, 2000), [reveler, playerGuid]()
+            {
+                if (Player* player = ObjectAccessor::GetPlayer(*reveler, playerGuid))
+                    if (!player->HasItemCount(ITEM_BREWFEST_SAMPLER))
+                        reveler->CastSpell(player, SPELL_BREWFEST_REVELER_CHUCKS_MUG, true);
+            });
+        }
+    }
+
+    void PickUpBrew()
+    {
+        std::list<GameObject*> steins;
+        me->GetGameObjectListWithEntryInGrid(steins, GO_BREWFEST_SUPER_BREW_STEIN, BREWFEST_CAMP_RANGE);
+        for (GameObject* stein : steins)
+        {
+            Player* player = stein->FindNearestPlayer(5.0f);
+            if (!player || player->HasAura(SPELL_BREWFEST_DRUNKEN_MASTER))
+                continue;
+
+            player->CastSpell(player, SPELL_BREWFEST_DRUNKEN_MASTER, true);
+            stein->Delete();
+        }
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        events.Update(diff);
+
+        while (uint32 eventId = events.ExecuteEvent())
+        {
+            switch (eventId)
+            {
+                case EVENT_BREWFEST_ATTACK_BEGIN:
+                    // Nobody there to defend the camp: the dwarves wait
+                    if (me->FindNearestPlayer(BREWFEST_CROWD_RANGE))
+                        BeginAttack();
+                    else
+                        events.ScheduleEvent(EVENT_BREWFEST_ATTACK_BEGIN, 30 * IN_MILLISECONDS);
+                    return;
+                case EVENT_BREWFEST_ATTACK_WON:
+                    EndAttack(true);
+                    return;
+                case EVENT_BREWFEST_MOLE_MACHINE:
+                    me->SummonCreature(NPC_BREWFEST_MOLE_MACHINE_BUNNY, GetArrivalPoint(), TEMPSUMMON_TIMED_DESPAWN, 20s);
+                    events.ScheduleEvent(EVENT_BREWFEST_MOLE_MACHINE, urand(2000, 3000));
+                    break;
+                case EVENT_BREWFEST_SUPER_BREW:
+                    PlaceSuperBrew(GetArrivalPoint());
+                    events.ScheduleEvent(EVENT_BREWFEST_SUPER_BREW, urand(30000, 60000));
+                    break;
+                case EVENT_BREWFEST_PICK_UP_BREW:
+                    PickUpBrew();
+                    events.ScheduleEvent(EVENT_BREWFEST_PICK_UP_BREW, 500);
+                    break;
+                case EVENT_BREWFEST_CHUCK_MUGS:
+                    ChuckMugs();
+                    events.ScheduleEvent(EVENT_BREWFEST_CHUCK_MUGS, 2000);
+                    break;
+                case EVENT_BREWFEST_SONG:
+                    if (Creature* herald = Herald())
+                        herald->AI()->Talk(SAY_HERALD_SONG);
+                    events.ScheduleEvent(EVENT_BREWFEST_SONG, urand(60000, 90000));
+                    break;
+            }
+        }
+    }
+};
+
+// 23894 - [DND] Brewfest Dark Iron Spawn Bunny
+struct npc_brewfest_dark_iron_mole_machine : public ScriptedAI
+{
+    npc_brewfest_dark_iron_mole_machine(Creature* creature) : ScriptedAI(creature) { }
+
+    EventMap events;
+    ObjectGuid machineGuid;
+
+    void IsSummonedBy(Unit* /*summoner*/) override
+    {
+        me->SetReactState(REACT_PASSIVE);
+        if (GameObject* machine = me->SummonGameObject(GO_BREWFEST_MOLE_MACHINE, me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), me->GetOrientation(), { }, 20, GO_SUMMON_TIMED_DESPAWN))
+            machineGuid = machine->GetGUID();
+
+        events.ScheduleEvent(EVENT_BREWFEST_MACHINE_OPENS, 250);
+        events.ScheduleEvent(EVENT_BREWFEST_DWARVES_LEAVE_MACHINE, 4000);
+        events.ScheduleEvent(EVENT_BREWFEST_MACHINE_GONE, 8000);
+    }
+
+    void EnterEvadeMode(EvadeReason /*why*/) override { }
+
+    void SetData(uint32 type, uint32 /*data*/) override
+    {
+        if (type == DATA_BREWFEST_LEAVE)
+            Leave();
+    }
+
+    void Leave()
+    {
+        events.Reset();
+        if (GameObject* machine = ObjectAccessor::GetGameObject(*me, machineGuid))
+            machine->Delete();
+        machineGuid.Clear();
+        me->DespawnOrUnsummon(1);
+    }
+
+    void ReleaseDwarves()
+    {
+        Creature* last = nullptr;
+        for (uint32 i = urand(1, 3); i > 0; --i)
+            if (Creature* dwarf = me->SummonCreature(NPC_BREWFEST_DWARF_GUZZLER, me->GetNearPosition(2.0f, frand(0.0f, 2 * float(M_PI))), TEMPSUMMON_CORPSE_TIMED_DESPAWN, 2s))
+                last = dwarf;
+
+        if (last)
+            last->AI()->Talk(SAY_GUZZLER_ARRIVE);
+
+        if (!roll_chance_i(35))
+            return;
+
+        std::list<Creature*> revelers = me->FindNearestCreatures(NPC_BREWFEST_REVELER, BREWFEST_CROWD_RANGE);
+        if (!revelers.empty())
+        {
+            Creature* reveler = Trinity::Containers::SelectRandomContainerElement(revelers);
+            reveler->m_Events.Schedule(urand(500, 2000), [reveler]() { reveler->AI()->Talk(SAY_REVELER_ALARM); });
+        }
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        events.Update(diff);
+
+        switch (events.ExecuteEvent())
+        {
+            case EVENT_BREWFEST_MACHINE_OPENS:
+                if (GameObject* machine = ObjectAccessor::GetGameObject(*me, machineGuid))
+                    machine->UseDoorOrButton();
+                break;
+            case EVENT_BREWFEST_DWARVES_LEAVE_MACHINE:
+                ReleaseDwarves();
+                break;
+            case EVENT_BREWFEST_MACHINE_GONE:
+                Leave();
+                break;
+        }
+    }
+};
+
+// 23709 - Dark Iron Guzzler
+struct npc_brewfest_dark_iron_guzzler : public ScriptedAI
+{
+    npc_brewfest_dark_iron_guzzler(Creature* creature) : ScriptedAI(creature) { }
+
+    EventMap events;
+    ObjectGuid kegGuid;
+    bool beaten = false;
+
+    void IsSummonedBy(Unit* /*summoner*/) override
+    {
+        me->SetReactState(REACT_PASSIVE);
+        // Even if the holiday ends in the middle of an attack, no dwarf stays behind
+        me->DespawnOrUnsummon(BREWFEST_ATTACK_TIME + MINUTE * IN_MILLISECONDS);
+
+        events.ScheduleEvent(EVENT_BREWFEST_FIND_KEG, 1000);
+        events.ScheduleEvent(EVENT_BREWFEST_SHOVE_PLAYERS, 5000);
+    }
+
+    void EnterEvadeMode(EvadeReason /*why*/) override { }
+    void AttackStart(Unit* /*who*/) override { }
+
+    void SetData(uint32 type, uint32 /*data*/) override
+    {
+        if (type == DATA_BREWFEST_LEAVE && !beaten)
+            me->DespawnOrUnsummon(1);
+    }
+
+    void SpellHit(Unit* /*caster*/, SpellInfo const* spell) override
+    {
+        if (beaten || (spell->Id != SPELL_BREWFEST_THROW_MUG && spell->Id != SPELL_BREWFEST_KNOCK_DOWN_POWER_UP))
+            return;
+
+        beaten = true;
+        events.Reset();
+        me->StopMoving();
+        if (Creature* generator = me->FindNearestCreature(NPC_BREWFEST_GENERATOR, BREWFEST_CAMP_RANGE))
+            generator->AI()->SetData(DATA_BREWFEST_DWARF_BEATEN, 1);
+        me->m_Events.Schedule(1, [this]() { me->Kill(me); });
+    }
+
+    void MovementInform(uint32 type, uint32 point) override
+    {
+        if (type != POINT_MOTION_TYPE || point != POINT_BREWFEST_KEG || beaten)
+            return;
+
+        if (Creature* keg = ObjectAccessor::GetCreature(*me, kegGuid))
+            me->SetFacingToObject(keg);
+        events.ScheduleEvent(EVENT_BREWFEST_DRINK, 10000);
+    }
+
+    void FindKeg()
+    {
+        Creature* nearest = nullptr;
+        for (Creature* keg : me->FindNearestCreatures(BrewfestKegs, BREWFEST_CAMP_RANGE))
+            if (keg->IsAlive() && keg->AI()->GetData(DATA_BREWFEST_KEG_DRAINED) < BREWFEST_KEG_SIPS)
+                if (!nearest || me->GetExactDist(keg) < me->GetExactDist(nearest))
+                    nearest = keg;
+
+        if (!nearest)
+        {
+            if (Creature* generator = me->FindNearestCreature(NPC_BREWFEST_GENERATOR, BREWFEST_CAMP_RANGE))
+                generator->AI()->SetData(DATA_BREWFEST_KEGS_EMPTY, 1);
+            return;
+        }
+
+        kegGuid = nearest->GetGUID();
+        me->SetWalk(false);
+        me->GetMotionMaster()->MovePoint(POINT_BREWFEST_KEG, nearest->GetNearPosition(2.5f, frand(0.0f, 2 * float(M_PI))));
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        events.Update(diff);
+
+        while (uint32 eventId = events.ExecuteEvent())
+        {
+            switch (eventId)
+            {
+                case EVENT_BREWFEST_FIND_KEG:
+                    FindKeg();
+                    return;
+                case EVENT_BREWFEST_DRINK:
+                {
+                    Creature* keg = ObjectAccessor::GetCreature(*me, kegGuid);
+                    if (!keg || keg->AI()->GetData(DATA_BREWFEST_KEG_DRAINED) >= BREWFEST_KEG_SIPS)
+                    {
+                        events.ScheduleEvent(EVENT_BREWFEST_FIND_KEG, 500);
+                        break;
+                    }
+                    me->HandleEmoteCommand(EMOTE_ONESHOT_EAT);
+                    keg->AI()->SetData(DATA_BREWFEST_KEG_DRAINED, 1);
+                    events.ScheduleEvent(EVENT_BREWFEST_DRINK, 20000);
+                    break;
+                }
+                case EVENT_BREWFEST_SHOVE_PLAYERS:
+                {
+                    std::list<Player*> players;
+                    me->GetPlayerListInGrid(players, 5.0f);
+                    for (Player* player : players)
+                        if (player->IsAlive() && !player->IsGameMaster())
+                            player->KnockbackFrom(me->GetPositionX(), me->GetPositionY(), 10.0f, 5.0f);
+                    events.ScheduleEvent(EVENT_BREWFEST_SHOVE_PLAYERS, 5000);
+                    break;
+                }
+            }
+        }
+    }
+};
+
+// 23700, 23702, 23706, 24372, 24373 - Festive kegs
+struct npc_brewfest_festive_keg : public ScriptedAI
+{
+    npc_brewfest_festive_keg(Creature* creature) : ScriptedAI(creature) { }
+
+    uint32 sips = 0;
+
+    void JustAppeared() override
+    {
+        me->SetReactState(REACT_PASSIVE);
+        me->SetControlled(true, UNIT_STATE_ROOT);
+    }
+
+    void AttackStart(Unit* /*who*/) override { }
+    void UpdateAI(uint32 /*diff*/) override { }
+
+    uint32 GetData(uint32 type) const override
+    {
+        return type == DATA_BREWFEST_KEG_DRAINED ? sips : 0;
+    }
+
+    void SetData(uint32 type, uint32 data) override
+    {
+        switch (type)
+        {
+            case DATA_BREWFEST_KEG_ATTACK:
+                sips = 0;
+                if (data)
+                    DoCast(me, SPELL_BREWFEST_KEG_MARKER, true);
+                else
+                    me->RemoveAurasDueToSpell(SPELL_BREWFEST_KEG_MARKER);
+                break;
+            case DATA_BREWFEST_KEG_DRAINED:
+                sips += data;
+                if (sips >= BREWFEST_KEG_SIPS)
+                    me->RemoveAurasDueToSpell(SPELL_BREWFEST_KEG_MARKER);
+                break;
+        }
+    }
+};
+
+// 42436 - Drink!
+class spell_brewfest_drink : public SpellScript
+{
+    PrepareSpellScript(spell_brewfest_drink);
+
+    // The empty mug flies at the nearest dwarf in front of the player, or at the S.T.O.U.T. where players practise
+    void ThrowMug()
+    {
+        Player* player = GetCaster()->ToPlayer();
+        if (!player)
+            return;
+
+        Creature* target = nullptr;
+        for (Creature* dwarf : player->FindNearestCreatures(NPC_BREWFEST_DWARF_GUZZLER, 20.0f))
+            if (dwarf->IsAlive() && player->HasInArc(float(M_PI), dwarf) && (!target || player->GetExactDist(dwarf) < player->GetExactDist(target)))
+                target = dwarf;
+
+        if (target)
+        {
+            player->CastSpell(target, SPELL_BREWFEST_THROW_MUG, true);
+            return;
+        }
+
+        Creature* stout = player->FindNearestCreature(NPC_BREWFEST_STOUT, 20.0f);
+        if (stout && player->HasInArc(float(M_PI), stout))
+        {
+            player->CastSpell(stout, SPELL_BREWFEST_THROW_MUG, true);
+            player->CastSpell(player, SPELL_BREWFEST_STOUT_CREDIT, true);
+        }
+    }
+
+    void Register() override
+    {
+        AfterCast += SpellCastFn(spell_brewfest_drink::ThrowMug);
+    }
+};
+
 void AddSC_event_brewfest()
 {
+    RegisterCreatureAI(npc_brewfest_dark_iron_generator);
+    RegisterCreatureAI(npc_brewfest_dark_iron_mole_machine);
+    RegisterCreatureAI(npc_brewfest_dark_iron_guzzler);
+    RegisterCreatureAI(npc_brewfest_festive_keg);
+    new spell_script<spell_brewfest_drink>("spell_brewfest_drink");
+
     new aura_script<spell_brewfest_giddyup>("spell_brewfest_giddyup");
     new aura_script<spell_brewfest_ram>("spell_brewfest_ram");
     new aura_script<spell_brewfest_ram_fatigue>("spell_brewfest_ram_fatigue");
